@@ -242,6 +242,10 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 
 プライバシー: [プライバシーポリシー](PRIVACY.md)(英語)を参照してください。要点は、Hugging Face からのモデルのダウンロード(`HF_HUB_OFFLINE=1` で無効化できます)と、クラウド認識を選んだときだけ発話を Google Gemini へ送ること以外、何も送信しないことです。
 
+## 関連記事
+
+- [Windowsでリアルタイム音声認識して別の声で読み上げる（Rust製）](https://oto-nari.com/posts/sttts-gui/)
+
 ## クレジット
 
 - [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)(MIT)と [v4.1-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF)・[Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)(MIT)、透かしの [SilentCipher](https://huggingface.co/sony/silentcipher)。各モデルカードには、ライセンスとは別に倫理的な利用制限があります
