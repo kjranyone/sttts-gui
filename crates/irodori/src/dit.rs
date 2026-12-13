@@ -16,7 +16,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 
 use crate::config::ModelConfig;
 use crate::nn::Linear;
-use crate::weights::Weights;
+use crate::weights::{Lazy, Weights};
 
 /// 無効キーに足すバイアス(softmax 後に厳密に 0 になる)
 const MASK_NEG: f64 = -1.0e9;
@@ -63,12 +63,24 @@ struct Rope {
 
 impl Rope {
     fn new(head_dim: usize, seq_len: usize, dev: &Device) -> Self {
+        Self::at(head_dim, &(0..seq_len).collect::<Vec<_>>(), false, dev)
+    }
+
+    /// 位置 `positions`(フレーム番号など)で回す表。`v5` は周波数を原典 v5 の `layers.rotary` の式
+    /// (`10000 ** (-2i / dim)`)で作る。エンコーダと v4 系の DiT は `precompute_freqs_cis` の式(`1 / 10000 ** (2i / dim)`)。
+    /// 値は同じだが f32 の丸めが 1 ulp 違うことがあるので、原典に合わせて使い分ける。
+    fn at(head_dim: usize, positions: &[usize], v5: bool, dev: &Device) -> Self {
         let half = head_dim / 2;
+        let seq_len = positions.len();
         let mut cos = Vec::with_capacity(seq_len * half);
         let mut sin = Vec::with_capacity(seq_len * half);
-        let freqs: Vec<f32> =
-            (0..half).map(|i| 1.0f32 / 10000f32.powf((2 * i) as f32 / head_dim as f32)).collect();
-        for p in 0..seq_len {
+        let freqs: Vec<f32> = (0..half)
+            .map(|i| {
+                let e = (2 * i) as f32 / head_dim as f32;
+                if v5 { 10000f32.powf(-e) } else { 1.0f32 / 10000f32.powf(e) }
+            })
+            .collect();
+        for &p in positions {
             for f in &freqs {
                 let a = (p as f32 * f) as f64;
                 cos.push(a.cos() as f32);
@@ -150,7 +162,7 @@ impl SwiGlu {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 話者エンコーダ(ReferenceLatentEncoder)
+// 潜在のエンコーダ(v4 系 `ReferenceLatentEncoder` / v5 `LatentEncoder`。話者の参照音声と、v5 の直前の音声に使う)
 // ---------------------------------------------------------------------------------------------
 
 struct SelfAttention {
@@ -198,7 +210,7 @@ struct TextBlock {
     mlp: SwiGlu,
 }
 
-struct SpeakerEncoder {
+struct LatentEncoder {
     in_proj: Linear,
     blocks: Vec<TextBlock>,
     heads: usize,
@@ -206,16 +218,15 @@ struct SpeakerEncoder {
     patch: usize,
 }
 
-impl SpeakerEncoder {
-    fn load(w: &Weights, cfg: &ModelConfig, dev: &Device) -> Result<Self> {
-        let dim = cfg.speaker_dim.context("speaker_dim")?;
-        let heads = cfg.speaker_heads.context("speaker_heads")?;
-        let layers = cfg.speaker_layers.context("speaker_layers")?;
+impl LatentEncoder {
+    /// `name` は `speaker_encoder` / `prefix_encoder`
+    #[allow(clippy::too_many_arguments)]
+    fn load(w: &Weights, name: &str, dim: usize, heads: usize, layers: usize, patch: usize, eps: f64, dev: &Device) -> Result<Self> {
+        ensure!(dim.is_multiple_of(heads) && (dim / heads).is_multiple_of(2), "{name}: bad head dim");
         let head_dim = dim / heads;
-        let eps = cfg.norm_eps;
         let mut blocks = Vec::with_capacity(layers);
         for i in 0..layers {
-            let p = format!("speaker_encoder.blocks.{i}");
+            let p = format!("{name}.blocks.{i}");
             blocks.push(TextBlock {
                 attention_norm: RmsNorm::from_weights(w, &format!("{p}.attention_norm.weight"), [1, 1, dim], eps, dev)?,
                 attention: SelfAttention::load(w, &format!("{p}.attention"), heads, head_dim, eps, dev)?,
@@ -223,16 +234,42 @@ impl SpeakerEncoder {
                 mlp: SwiGlu::load(w, &format!("{p}.mlp"), dev)?,
             });
         }
-        Ok(Self {
-            in_proj: Linear::load(w, "speaker_encoder.in_proj", true, dev)?,
-            blocks,
-            heads,
-            head_dim,
-            patch: cfg.speaker_patch_size.context("speaker_patch_size")?,
-        })
+        Ok(Self { in_proj: Linear::load(w, &format!("{name}.in_proj"), true, dev)?, blocks, heads, head_dim, patch })
     }
 
-    /// `latent`: `[B, T, Dp]`(パッチ化後の次元でさらに系列方向に `speaker_patch_size` でまとめた後)、
+    /// 潜在 `[B, T, D]` を `patch` フレームずつまとめて `[B, T', D * patch]` にする(マスクは `[B, T]` → `[B, T']`)。
+    /// v5(原典 `patch_sequence_with_mask`)は端数のパッチを 0 で埋めて残し、1 フレームでも有効なパッチを有効とする。
+    /// v4 系は端数を捨て、全フレームが有効なパッチだけを有効とする。
+    fn patchify(&self, latent: Tensor<3>, mask: Tensor<2>, keep_partial: bool) -> Result<(Tensor<3>, Tensor<2>)> {
+        let [b, t, d] = latent.dims();
+        ensure!(mask.dims() == [b, t], "latent mask shape {:?} != {:?}", mask.dims(), [b, t]);
+        let p = self.patch;
+        if keep_partial {
+            ensure!(t > 0, "empty latent sequence");
+            let latent = latent.mul(mask.clone().reshape([b, t, 1]));
+            let pad = (p - t % p) % p;
+            let dev = latent.device();
+            let (latent, mask) = if pad > 0 {
+                (Tensor::cat(vec![latent, Tensor::<3>::zeros([b, pad, d], &dev)], 1), Tensor::cat(vec![mask, Tensor::<2>::zeros([b, pad], &dev)], 1))
+            } else {
+                (latent, mask)
+            };
+            let n = (t + pad) / p;
+            return Ok((latent.reshape([b, n, d * p]), mask.reshape([b, n, p]).max_dim(2).reshape([b, n])));
+        }
+        let usable = (t / p) * p;
+        if usable == 0 {
+            bail!("reference too short for speaker_patch_size={p}: {t} frames");
+        }
+        if p == 1 {
+            return Ok((latent, mask));
+        }
+        let l = latent.narrow(1, 0, usable).reshape([b, usable / p, d * p]);
+        let m = mask.narrow(1, 0, usable).reshape([b, usable / p, p]).min_dim(2).reshape([b, usable / p]);
+        Ok((l, m))
+    }
+
+    /// `latent`: `[B, T, Dp]`([`Self::patchify`] でまとめた後)、
     /// `mask`: `[B, T]`
     fn forward(&self, latent: Tensor<3>, mask: Tensor<2>) -> Tensor<3> {
         let [b, s, _] = latent.dims();
@@ -308,7 +345,7 @@ impl LowRankAdaLn {
     }
 }
 
-/// 層ごとの条件 K/V(text → speaker → caption の順に系列方向へ連結済み)。`[B, H, Sctx, Dh]`
+/// 層ごとの条件 K/V(text → speaker → caption(v5 は声)→ 話し方 → 直前の音声 の順に系列方向へ連結済み)。`[B, H, Sctx, Dh]`
 pub struct LayerKv {
     pub k: Tensor<4>,
     pub v: Tensor<4>,
@@ -353,14 +390,34 @@ impl ContextKv {
 }
 
 /// エンコード済み条件(`encode_conditions` の出力に相当)。マスクは f32(1.0 / 0.0)。
+/// None の条件は使わない(原典の「状態はあるがマスクが全無効」と同じ結果)。
 #[derive(Clone)]
 pub struct Conditions {
     pub text_state: Tensor<3>,
     pub text_mask: Tensor<2>,
     pub speaker_state: Option<Tensor<3>>,
     pub speaker_mask: Option<Tensor<2>>,
+    /// v4 系の caption。v5 では声の caption(Voice)
     pub caption_state: Option<Tensor<3>>,
     pub caption_mask: Option<Tensor<2>>,
+    /// v5: 話し方の caption(Style)
+    pub style_state: Option<Tensor<3>>,
+    pub style_mask: Option<Tensor<2>>,
+    /// v5: 直前の音声(続きの生成)
+    pub prefix: Option<PrefixCondition>,
+}
+
+/// 直前の音声の条件([`Dit::encode_prefix`])。生成するフレームは、この音声の長さ `frames` の位置から始まる
+/// (直前の音声と生成部分は同じ時間軸に並ぶ)。
+#[derive(Clone)]
+pub struct PrefixCondition {
+    /// パッチごとの状態 `[B, P, prefix_dim]`
+    pub state: Tensor<3>,
+    pub mask: Tensor<2>,
+    /// 各パッチの先頭フレームの位置(0, patch, 2 * patch, ..)
+    pub positions: Vec<usize>,
+    /// 直前の音声のフレーム数(= 生成の開始位置)
+    pub frames: usize,
 }
 
 impl Conditions {
@@ -368,14 +425,36 @@ impl Conditions {
         self.text_state.dims()[0]
     }
 
-    /// K/V の連結順(text, speaker, caption)と同じ順のキーマスク `[B, Sctx]`
+    /// v4 系の条件(text と、あれば話者・caption)
+    pub fn new(text_state: Tensor<3>, text_mask: Tensor<2>) -> Self {
+        Self {
+            text_state,
+            text_mask,
+            speaker_state: None,
+            speaker_mask: None,
+            caption_state: None,
+            caption_mask: None,
+            style_state: None,
+            style_mask: None,
+            prefix: None,
+        }
+    }
+
+    /// 生成するフレームの開始位置(直前の音声の長さ。無ければ 0)
+    pub fn target_start(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.frames)
+    }
+
+    /// K/V の連結順(text, speaker, caption, style, prefix)と同じ順のキーマスク `[B, Sctx]`
     fn context_mask(&self) -> Tensor<2> {
         let mut parts = vec![self.text_mask.clone()];
-        if let (Some(_), Some(m)) = (&self.speaker_state, &self.speaker_mask) {
-            parts.push(m.clone());
+        for (state, mask) in [(&self.speaker_state, &self.speaker_mask), (&self.caption_state, &self.caption_mask), (&self.style_state, &self.style_mask)] {
+            if let (Some(_), Some(m)) = (state, mask) {
+                parts.push(m.clone());
+            }
         }
-        if let (Some(_), Some(m)) = (&self.caption_state, &self.caption_mask) {
-            parts.push(m.clone());
+        if let Some(p) = &self.prefix {
+            parts.push(p.mask.clone());
         }
         Tensor::cat(parts, 1)
     }
@@ -426,8 +505,17 @@ struct JointAttention {
     wv_text: Linear,
     wk_speaker: Option<Linear>,
     wv_speaker: Option<Linear>,
+    /// v4 系は `wk_caption`、v5 は `wk_voice`(声の caption)
     wk_caption: Option<Linear>,
     wv_caption: Option<Linear>,
+    /// v5: 話し方の caption
+    wk_style: Option<Linear>,
+    wv_style: Option<Linear>,
+    /// v5: 直前の音声(原典の名前は `wk_latent` / `wv_latent`)
+    wk_prefix: Option<Linear>,
+    wv_prefix: Option<Linear>,
+    /// v5 か(RoPE の周波数の式)
+    v5: bool,
     wo: Linear,
     q_norm: RmsNorm<4>,
     k_norm: RmsNorm<4>,
@@ -443,14 +531,20 @@ impl JointAttention {
         let opt = |n: &str| -> Result<Option<Linear>> {
             if w.contains(&format!("{prefix}.{n}.weight")) { Ok(Some(lin(n)?)) } else { Ok(None) }
         };
+        let caption = if cfg.is_v5() { "voice" } else { "caption" };
         Ok(Self {
             qkvg: QkvGate::load(w, prefix, dev)?,
             wk_text: lin("wk_text")?,
             wv_text: lin("wv_text")?,
             wk_speaker: opt("wk_speaker")?,
             wv_speaker: opt("wv_speaker")?,
-            wk_caption: opt("wk_caption")?,
-            wv_caption: opt("wv_caption")?,
+            wk_caption: opt(&format!("wk_{caption}"))?,
+            wv_caption: opt(&format!("wv_{caption}"))?,
+            wk_style: opt("wk_style")?,
+            wv_style: opt("wv_style")?,
+            wk_prefix: opt("wk_latent")?,
+            wv_prefix: opt("wv_latent")?,
+            v5: cfg.is_v5(),
             wo: lin("wo")?,
             q_norm: RmsNorm::from_weights(w, &format!("{prefix}.q_norm.weight"), [1, 1, heads, hd], eps, dev)?,
             k_norm: RmsNorm::from_weights(w, &format!("{prefix}.k_norm.weight"), [1, 1, heads, hd], eps, dev)?,
@@ -460,23 +554,40 @@ impl JointAttention {
 
     /// 条件側の K(RMSNorm 済み)と V を `[B,H,S,Dh]` で返し、連結する
     fn project_context(&self, c: &Conditions) -> Result<LayerKv> {
-        let proj = |lk: &Linear, lv: &Linear, s: &Tensor<3>| {
+        // `rope` は直前の音声だけ(生成部分と同じ時間軸の位置を、前半のヘッドに持たせる)
+        let proj = |lk: &Linear, lv: &Linear, s: &Tensor<3>, rope: Option<&Rope>| {
             let [b, n, _] = s.dims();
             let hd = lk.out_dim() / self.heads;
             let k = self.k_norm.forward(lk.forward3(s.clone()).reshape([b, n, self.heads, hd]));
+            let k = match rope {
+                Some(r) => r.apply_half(k),
+                None => k,
+            };
             let v = lv.forward3(s.clone()).reshape([b, n, self.heads, hd]);
             (k.swap_dims(1, 2), v.swap_dims(1, 2))
         };
-        let (k, v) = proj(&self.wk_text, &self.wv_text, &c.text_state);
+        let (k, v) = proj(&self.wk_text, &self.wv_text, &c.text_state, None);
         let (mut ks, mut vs) = (vec![k], vec![v]);
-        // 話者・キャプションの状態が None のときは、その条件を使わない(全トークンが無効マスクなのと同じ結果)
-        if let (Some(lk), Some(lv), Some(s)) = (&self.wk_speaker, &self.wv_speaker, &c.speaker_state) {
-            let (k, v) = proj(lk, lv, s);
-            ks.push(k);
-            vs.push(v);
+        // 状態が None の条件は使わない(全トークンが無効マスクなのと同じ結果)
+        for (lk, lv, state) in [
+            (&self.wk_speaker, &self.wv_speaker, &c.speaker_state),
+            (&self.wk_caption, &self.wv_caption, &c.caption_state),
+            (&self.wk_style, &self.wv_style, &c.style_state),
+        ] {
+            match (lk, lv, state) {
+                (Some(lk), Some(lv), Some(s)) => {
+                    let (k, v) = proj(lk, lv, s, None);
+                    ks.push(k);
+                    vs.push(v);
+                }
+                (None, _, Some(_)) | (_, None, Some(_)) => bail!("this checkpoint has no projection for one of the given conditions"),
+                _ => {}
+            }
         }
-        if let (Some(lk), Some(lv), Some(s)) = (&self.wk_caption, &self.wv_caption, &c.caption_state) {
-            let (k, v) = proj(lk, lv, s);
+        if let Some(p) = &c.prefix {
+            let (lk, lv) = self.wk_prefix.as_ref().zip(self.wv_prefix.as_ref()).context("this checkpoint cannot continue preceding audio")?;
+            let rope = Rope::at(lk.out_dim() / self.heads, &p.positions, self.v5, &p.state.device());
+            let (k, v) = proj(lk, lv, &p.state, Some(&rope));
             ks.push(k);
             vs.push(v);
         }
@@ -547,8 +658,11 @@ pub struct Dit {
     in_proj: Linear,
     out_norm: RmsNorm<3>,
     out_proj: Linear,
-    speaker_encoder: Option<SpeakerEncoder>,
+    speaker_encoder: Option<LatentEncoder>,
     speaker_norm: Option<RmsNorm<3>>,
+    /// v5: 直前の音声のエンコーダとノルム
+    /// v5 の続きの生成のエンコーダ。続きの生成を初めて使うときに読み込む
+    prefix_encoder: Option<Lazy<(LatentEncoder, RmsNorm<3>)>>,
 }
 
 /// タイムステップ埋め込み(原典 `get_timestep_embedding`)。`[B] → [B, dim]`
@@ -595,12 +709,28 @@ impl Dit {
         }
         let (speaker_encoder, speaker_norm) = if cfg.use_speaker_condition {
             let dim = cfg.speaker_dim.context("speaker_dim")?;
+            let (heads, layers) = (cfg.speaker_heads.context("speaker_heads")?, cfg.speaker_layers.context("speaker_layers")?);
+            let patch = cfg.speaker_patch_size.context("speaker_patch_size")?;
             (
-                Some(SpeakerEncoder::load(w, cfg, device)?),
+                Some(LatentEncoder::load(w, "speaker_encoder", dim, heads, layers, patch, eps, device)?),
                 Some(RmsNorm::from_weights(w, "speaker_norm.weight", [1, 1, dim], eps, device)?),
             )
         } else {
             (None, None)
+        };
+        let prefix_encoder = match cfg.prefix_dim {
+            Some(dim) => {
+                let (heads, layers) = (cfg.prefix_heads.context("prefix_heads")?, cfg.prefix_layers.context("prefix_layers")?);
+                let patch = cfg.prefix_patch_size.context("prefix_patch_size")?;
+                let (w, device) = (w.clone(), device.clone());
+                Some(Lazy::new(move || {
+                    Ok((
+                        LatentEncoder::load(&w, "prefix_encoder", dim, heads, layers, patch, eps, &device)?,
+                        RmsNorm::from_weights(&w, "prefix_norm.weight", [1, 1, dim], eps, &device)?,
+                    ))
+                }))
+            }
+            None => None,
         };
         Ok(Self {
             cfg: cfg.clone(),
@@ -613,6 +743,7 @@ impl Dit {
             out_proj: Linear::load(w, "out_proj", true, device)?,
             speaker_encoder,
             speaker_norm,
+            prefix_encoder,
         })
     }
 
@@ -641,20 +772,8 @@ impl Dit {
             let mk = Tensor::<2>::zeros([batch, 2], &self.device);
             return Ok((st, mk));
         };
-        let [b, t, d] = latent.dims();
-        ensure!(mask.dims() == [b, t], "ref mask shape {:?} != {:?}", mask.dims(), [b, t]);
-        let p = enc.patch;
-        let usable = (t / p) * p;
-        if usable == 0 {
-            bail!("reference too short for speaker_patch_size={p}: {t} frames");
-        }
-        let (latent, mask) = if p > 1 {
-            let l = latent.narrow(1, 0, usable).reshape([b, usable / p, d * p]);
-            let m = mask.narrow(1, 0, usable).reshape([b, usable / p, p]).min_dim(2).reshape([b, usable / p]);
-            (l, m)
-        } else {
-            (latent, mask)
-        };
+        let b = latent.dims()[0];
+        let (latent, mask) = enc.patchify(latent, mask, self.cfg.is_v5())?;
         let s = mask.dims()[1];
         let state = enc.forward(latent, mask.clone());
         let state = norm.forward(state);
@@ -666,7 +785,25 @@ impl Dit {
         Ok((Tensor::cat(vec![mean_tok, state], 1), Tensor::cat(vec![has_any, mask], 1)))
     }
 
-    /// 層ごとの text / speaker / caption の K,V を事前計算する(条件が固定の間は全ステップで共通)
+    /// 直前の音声(続きの生成)を条件にする。`latent` は `[B, H, latent_dim]`(全フレーム有効)。
+    /// 原典 `encode_prefix`: エンコーダの中の位置はパッチ番号、DiT が見るキーの位置は各パッチの先頭フレーム。
+    pub fn encode_prefix(&self, latent: Tensor<3>) -> Result<PrefixCondition> {
+        let lazy = self.prefix_encoder.as_ref().context("this checkpoint cannot continue preceding audio (v5 models only)")?;
+        let (enc, norm) = lazy.get().context("loading the prefix encoder")?;
+        let [b, frames, _] = latent.dims();
+        ensure!(frames > 0, "preceding audio is empty");
+        let (patched, mask) = enc.patchify(latent, Tensor::<2>::ones([b, frames], &self.device), true)?;
+        let n = mask.dims()[1];
+        let state = norm.forward(enc.forward(patched, mask.clone()));
+        Ok(PrefixCondition { state, mask, positions: (0..n).map(|i| i * enc.patch).collect(), frames })
+    }
+
+    /// v5 の構造か
+    pub fn is_v5(&self) -> bool {
+        self.cfg.is_v5()
+    }
+
+    /// 層ごとの text / speaker / caption(と v5 の style / prefix)の K,V を事前計算する(条件が固定の間は全ステップで共通)
     pub fn build_context_kv_cache(&self, c: &Conditions) -> Result<ContextKv> {
         let layers = self.blocks.iter().map(|b| b.attention.project_context(c)).collect::<Result<Vec<_>>>()?;
         let has_speaker = self.blocks.first().is_some_and(|b| b.attention.wk_speaker.is_some());
@@ -743,7 +880,7 @@ impl Dit {
             None => self.build_context_kv_cache(cond)?,
         };
         ensure!(kv.layers.len() == self.blocks.len(), "context kv cache layer count mismatch");
-        // 連結キー = [自己(valid_len まで有効)、text、speaker、caption]
+        // 連結キー = [自己(valid_len まで有効)、text、speaker、caption、style、prefix]
         let mut ctx_mask = cond.context_mask();
         // キーの数を 4 の倍数にそろえる(GPU の行列積の条件)。足したキーは無効(マスク 0)なので結果は変わらない
         let pad = (4 - (s + ctx_mask.dims()[1]) % 4) % 4;
@@ -762,7 +899,9 @@ impl Dit {
             Tensor::cat(vec![Tensor::<2>::ones([b, valid_len], dev), Tensor::<2>::zeros([b, s - valid_len], dev)], 1)
         };
         let bias = mask_to_bias(Tensor::cat(vec![self_mask, ctx_mask], 1), heads, s);
-        let rope = Rope::new(self.cfg.model_dim / heads, s, dev);
+        // 生成するフレームの位置は、直前の音声の長さから始まる(無ければ 0 から)
+        let start = cond.target_start();
+        let rope = Rope::at(self.cfg.model_dim / heads, &(start..start + s).collect::<Vec<_>>(), self.cfg.is_v5(), dev);
         Ok(Prepared { kv, bias, rope, batch: b, seq_len: s })
     }
 

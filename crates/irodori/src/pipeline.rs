@@ -1,5 +1,6 @@
 //! テキスト(+キャプション+参照音声)から音声を作る一連の処理。
 //! PyTorch 実装 `irodori_tts.inference_runtime.InferenceRuntime.synthesize` に対応する(MeanFlow と RF)。
+//! このファイルは共通の型と v4 系(v4.1 Small、v4 Large)の流れ。v5 の流れは `pipeline_v5.rs`。
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -13,7 +14,7 @@ use crate::codec::{DEFAULT_NORMALIZE_DB, DacVae};
 use crate::condition::{TextConditioner, caption_inputs};
 use crate::config::ModelConfig;
 use crate::dit::{Conditions, Dit};
-use crate::duration::{DurationInputs, DurationPredictor, frames_from_log};
+use crate::duration::{DurationInputs, DurationPredictor, DurationPredictorV5, frames_from_log};
 use crate::sampler::{
     CfgGuidanceMode, RfOptions, SpeakerKvScale, SpeakerUncondMode, TSchedule, find_flattening_point, sample_euler_meanflow_padded,
     sample_euler_rf_cfg_padded, unpatchify_latent,
@@ -83,18 +84,42 @@ impl TtsPaths {
     }
 }
 
-/// 1 回の合成の指定(原典 `SamplingRequest`)。`cfg_*` 以下は RF のモデルだけで効く(MeanFlow は CFG を蒸留で
-/// 織り込み済みで、原典と同じく無視する)。
+/// 1 回の合成の指定(原典 `SamplingRequest`。v4 系と v5 の項目を合わせたもの)。`cfg_*` 以下は RF のモデルだけで効く
+/// (MeanFlow は CFG を蒸留で織り込み済みで、原典と同じく無視する)。
+///
+/// モデルの世代で意味を持たない入力(v5 に `caption`、v4 系に `voice_caption` / `style_caption` / 続きの生成 /
+/// 複数の参照音声)は、黙って捨てずエラーにする。世代ごとの CFG の倍率(v4 系の `cfg_scale_caption`、v5 の
+/// `cfg_scale_voice` / `cfg_scale_style` / `cfg_scale_tag` と `cfg_min_t_*`)は、もう一方の世代では使わない。
 #[derive(Debug, Clone)]
 pub struct SamplingRequest {
+    /// 読み上げる文。v5 はタグを書ける(自由記述の `[...]` と、範囲の `<whisper>…</whisper>` など)
     pub text: String,
+    /// v4 系: 声と話し方をまとめて書く caption(v5 は `voice_caption` と `style_caption` に分かれた)
     pub caption: Option<String>,
-    /// 参照音声(WAV / FLAC)。`no_ref` が false のとき必要
+    /// v5: 声の caption(どんな声か)。参照音声とは同時に指定できない(原典と同じくエラー)
+    pub voice_caption: Option<String>,
+    /// v5: 話し方の caption(どう話すか)。参照音声とも声の caption とも組み合わせられる
+    pub style_caption: Option<String>,
+    /// 参照音声(WAV / FLAC)。v4 系は `no_ref` が false のとき必要
     pub ref_wav: Option<PathBuf>,
-    /// 符号化済みの参照潜在 `[1, T, latent_dim]`(`Tts::encode_reference` の結果)。指定すると `ref_wav` の読み込みと
-    /// 符号化を省く(同じ声を繰り返し使うときのキャッシュ用)。
+    /// v5: 複数の参照音声(1 本ずつ符号化して、この順に時間方向へつなぐ。`ref_wav` とは同時に指定できない)
+    pub ref_wavs: Vec<PathBuf>,
+    /// 符号化済みの参照潜在 `[1, T, latent_dim]`(`Tts::encode_reference` / `Tts::encode_references` の結果)。
+    /// 指定すると参照音声の読み込みと符号化を省く(同じ声を繰り返し使うときのキャッシュ用)。
     pub ref_latent: Option<Tensor<3>>,
+    /// 参照音声を使わない。v5 は参照音声を指定しなければ話者なしになるので、指定は不要
     pub no_ref: bool,
+    /// v5 の続きの生成: 直前の音声で読まれた文(`continuation_wav` か `continuation_latent` と必ず組で指定する)。
+    /// モデルは「この文 + `text`」を条件に、`text` の分だけを直前の音声の続きとして生成する
+    pub original_text: Option<String>,
+    /// v5 の続きの生成: 直前の音声(WAV / FLAC)
+    pub continuation_wav: Option<PathBuf>,
+    /// v5 の続きの生成: 直前の音声の潜在 `[1, T, latent_dim]`(`Tts::encode_continuation` の結果)
+    pub continuation_latent: Option<Tensor<3>>,
+    /// v5: トークン数の上限(None はモデルの学習時の値。超えたら切り詰めずエラー)
+    pub max_text_len: Option<usize>,
+    pub max_voice_len: Option<usize>,
+    pub max_style_len: Option<usize>,
     /// None なら乱数で決め、`SynthResult::used_seed` に返す(PyTorch とは別の乱数列)
     pub seed: Option<u64>,
     /// None ならモデルの既定(MeanFlow 4、RF 40)
@@ -103,7 +128,8 @@ pub struct SamplingRequest {
     /// 長さを秒で指定(長さ予測を使わない)
     pub seconds: Option<f64>,
     pub min_seconds: f64,
-    pub max_seconds: f64,
+    /// None ならモデルの上限(v4 系は 30 秒。v5 は学習時のクリップ長 60 秒で、指定してもそれを超えない)
+    pub max_seconds: Option<f64>,
     pub max_ref_seconds: Option<f64>,
     pub ref_normalize_db: Option<f32>,
     pub ref_ensure_max: bool,
@@ -114,14 +140,24 @@ pub struct SamplingRequest {
     /// SilentCipher の透かしを入れる(使えるときのみ)
     pub watermark: bool,
     pub cfg_scale_text: f64,
+    /// v4 系: caption の倍率
     pub cfg_scale_caption: f64,
     pub cfg_scale_speaker: f64,
-    /// 指定すると text / caption / speaker の倍率をすべてこの値にする
+    /// v5: 声の caption・話し方の caption・タグの倍率
+    pub cfg_scale_voice: f64,
+    pub cfg_scale_style: f64,
+    pub cfg_scale_tag: f64,
+    /// v4 系: 指定すると text / caption / speaker の倍率をすべてこの値にする(v5 には無い。指定するとエラー)
     pub cfg_scale: Option<f64>,
+    /// v5 は independent と alternating だけ(joint はエラー)
     pub cfg_guidance_mode: CfgGuidanceMode,
     /// CFG をかける時刻の範囲
     pub cfg_min_t: f64,
     pub cfg_max_t: f64,
+    /// v5: 声の caption・話し方の caption・タグの CFG を始める時刻(テキストや話者より遅く始める)
+    pub cfg_min_t_voice: f64,
+    pub cfg_min_t_style: f64,
+    pub cfg_min_t_tag: f64,
     /// 初期ノイズに掛ける倍率
     pub truncation_factor: Option<f64>,
     /// Temporal score rescaling(両方指定したときだけ効く)
@@ -143,15 +179,24 @@ impl Default for SamplingRequest {
         Self {
             text: String::new(),
             caption: None,
+            voice_caption: None,
+            style_caption: None,
             ref_wav: None,
+            ref_wavs: Vec::new(),
             ref_latent: None,
             no_ref: false,
+            original_text: None,
+            continuation_wav: None,
+            continuation_latent: None,
+            max_text_len: None,
+            max_voice_len: None,
+            max_style_len: None,
             seed: None,
             num_steps: None,
             duration_scale: 1.0,
             seconds: None,
             min_seconds: 0.5,
-            max_seconds: 30.0,
+            max_seconds: None,
             max_ref_seconds: None,
             ref_normalize_db: Some(DEFAULT_NORMALIZE_DB),
             ref_ensure_max: true,
@@ -163,10 +208,16 @@ impl Default for SamplingRequest {
             cfg_scale_text: 3.0,
             cfg_scale_caption: 3.0,
             cfg_scale_speaker: 5.0,
+            cfg_scale_voice: 3.0,
+            cfg_scale_style: 5.0,
+            cfg_scale_tag: 5.0,
             cfg_scale: None,
             cfg_guidance_mode: CfgGuidanceMode::Independent,
             cfg_min_t: 0.5,
             cfg_max_t: 1.0,
+            cfg_min_t_voice: 0.7,
+            cfg_min_t_style: 0.7,
+            cfg_min_t_tag: 0.7,
             truncation_factor: None,
             rescale_k: None,
             rescale_sigma: None,
@@ -201,7 +252,30 @@ impl SamplingRequest {
         if !has_caption {
             caption = 0.0;
         }
-        let speaker_kv = match self.speaker_kv_scale {
+        let speaker_kv = self.speaker_kv(has_speaker, messages)?;
+        Ok(RfOptions {
+            steps,
+            cfg_scale_text: text as f32,
+            cfg_scale_caption: caption as f32,
+            cfg_scale_speaker: speaker as f32,
+            mode: self.cfg_guidance_mode,
+            cfg_min_t: self.cfg_min_t,
+            cfg_max_t: self.cfg_max_t,
+            truncation_factor: self.truncation_factor.map(|f| f as f32),
+            rescale: self.rescale_k.zip(self.rescale_sigma).map(|(k, s)| (k as f32, s as f32)),
+            speaker_kv,
+            speaker_uncond: self.speaker_uncond_mode,
+            schedule: self.schedule(),
+        })
+    }
+
+    pub(crate) fn schedule(&self) -> TSchedule {
+        if self.t_schedule_sway { TSchedule::Sway(self.sway_coeff as f32) } else { TSchedule::Linear }
+    }
+
+    /// 話者 K/V の強調の指定(原典 `resolve_speaker_kv_options`)。話者がいなければ使わない
+    pub(crate) fn speaker_kv(&self, has_speaker: bool, messages: &mut Vec<String>) -> Result<Option<SpeakerKvScale>> {
+        Ok(match self.speaker_kv_scale {
             Some(_) if !has_speaker => {
                 messages.push(trf!(
                     "info: speaker conditioning is disabled for this request; ignoring speaker_kv_scale.",
@@ -217,20 +291,6 @@ impl SamplingRequest {
                 Some(SpeakerKvScale { scale: scale as f32, max_layers: self.speaker_kv_max_layers, min_t: min_t as f32 })
             }
             None => None,
-        };
-        Ok(RfOptions {
-            steps,
-            cfg_scale_text: text as f32,
-            cfg_scale_caption: caption as f32,
-            cfg_scale_speaker: speaker as f32,
-            mode: self.cfg_guidance_mode,
-            cfg_min_t: self.cfg_min_t,
-            cfg_max_t: self.cfg_max_t,
-            truncation_factor: self.truncation_factor.map(|f| f as f32),
-            rescale: self.rescale_k.zip(self.rescale_sigma).map(|(k, s)| (k as f32, s as f32)),
-            speaker_kv,
-            speaker_uncond: self.speaker_uncond_mode,
-            schedule: if self.t_schedule_sway { TSchedule::Sway(self.sway_coeff as f32) } else { TSchedule::Linear },
         })
     }
 }
@@ -251,7 +311,16 @@ pub struct SynthResult {
 pub struct Trace {
     pub text_state: Option<Tensor<3>>,
     pub speaker_state: Option<Tensor<3>>,
+    /// v4 系の caption。v5 では声の caption
     pub caption_state: Option<Tensor<3>>,
+    /// v5: 話し方の caption
+    pub style_state: Option<Tensor<3>>,
+    /// v5: モデルに渡したテキストのトークン ID(BOS つき、パディングなし)
+    pub text_ids: Vec<i64>,
+    /// v5(RF): 入れておくと、ステップ i をこの潜在 `[1, T, latent_dim]` から進める(参照の入力を与えて 1 ステップずつ確かめる)
+    pub step_inputs: Vec<Tensor<3>>,
+    /// v5(RF): 各ステップの前の潜在と、最後に最終の潜在(`step_inputs` を与えたときは、与える前の値)
+    pub step_states: Vec<Tensor<3>>,
     pub duration_log_frames: Option<f32>,
     pub latent_steps: usize,
     pub latent: Option<Tensor<3>>,
@@ -261,8 +330,8 @@ pub struct Trace {
 /// コーデックの 1 窓の長さ(潜在フレーム。25 フレーム = 1 秒)と、前後に付ける文脈(受容野の確保に 8 以上が必要)。
 /// 窓が短いと文脈の分の重複計算と起動回数が増える(B580 で 8 秒の音声が窓 25 で 0.27 秒、100 で 0.17 秒、200 で 0.14 秒)。
 /// 長いほど一時メモリが増える(窓 100 で約 +0.45 GB、200 で約 +0.9 GB)ので、GPU を他と分け合える 100 にする。
-const DECODE_WINDOW: usize = 100;
-const DECODE_CONTEXT: usize = 8;
+pub(crate) const DECODE_WINDOW: usize = 100;
+pub(crate) const DECODE_CONTEXT: usize = 8;
 
 /// ウォームアップ用の文(トークン数・音声長・奇偶の違う長さを散らす)
 const WARMUP_TEXTS: &[&str] = &[
@@ -275,13 +344,15 @@ const WARMUP_TEXTS: &[&str] = &[
 
 pub struct Tts {
     pub cfg: ModelConfig,
-    tokenizer: Tokenizer,
-    cond: TextConditioner,
-    dit: Dit,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) cond: TextConditioner,
+    pub(crate) dit: Dit,
     duration: Option<DurationPredictor>,
-    codec: DacVae,
-    watermarker: Option<Watermarker>,
-    device: Device,
+    /// v5 の長さ予測(タグを数える)
+    pub(crate) duration_v5: Option<DurationPredictorV5>,
+    pub(crate) codec: DacVae,
+    pub(crate) watermarker: Option<Watermarker>,
+    pub(crate) device: Device,
 }
 
 impl Tts {
@@ -294,13 +365,15 @@ impl Tts {
         ensure!(cfg.latent_patch_size == 1, "latent_patch_size != 1 は未対応です({})", cfg.latent_patch_size);
         let tokenizer = Tokenizer::load(&paths.tokenizer_dir)?;
         let dit = Dit::load(&w, &cfg, device)?;
-        let duration = if cfg.use_duration_predictor { Some(DurationPredictor::load(&w, &cfg, device)?) } else { None };
+        let v5 = cfg.is_v5();
+        let duration = if cfg.use_duration_predictor && !v5 { Some(DurationPredictor::load(&w, &cfg, device)?) } else { None };
+        let duration_v5 = if cfg.use_duration_predictor && v5 { Some(DurationPredictorV5::load(&w, &cfg, device)?) } else { None };
         let codec = DacVae::load(&paths.codec_weights, device)?;
         let watermarker = match &paths.watermark_dir {
             Some(d) => Some(Watermarker::load(d, device)?),
             None => None,
         };
-        Ok(Self { cfg, tokenizer, cond, dit, duration, codec, watermarker, device: device.clone() })
+        Ok(Self { cfg, tokenizer, cond, dit, duration, duration_v5, codec, watermarker, device: device.clone() })
     }
 
     /// GPU のカーネルを先にコンパイルしておく(長さの違うダミー発話を数回合成して捨てる)。
@@ -317,6 +390,11 @@ impl Tts {
     /// MeanFlow のモデルか(false なら RF。既定のステップ数と CFG の扱いが違う)
     pub fn is_meanflow(&self) -> bool {
         self.cfg.is_meanflow()
+    }
+
+    /// v5 のモデルか(タグ、声と話し方の caption の分離、続きの生成、複数の参照音声が使える。v4 系の `caption` は使えない)
+    pub fn is_v5(&self) -> bool {
+        self.cfg.is_v5()
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -338,6 +416,21 @@ impl Tts {
         noise: Option<Tensor<3>>,
         mut trace: Option<&mut Trace>,
     ) -> Result<SynthResult> {
+        if self.cfg.is_v5() {
+            return self.synthesize_v5(req, noise, trace);
+        }
+        // v5 だけの入力は黙って捨てない
+        for (name, given) in [
+            ("voice_caption", req.voice_caption.as_deref().is_some_and(|c| !c.trim().is_empty())),
+            ("style_caption", req.style_caption.as_deref().is_some_and(|c| !c.trim().is_empty())),
+            ("ref_wavs", !req.ref_wavs.is_empty()),
+            ("original_text", req.original_text.as_deref().is_some_and(|c| !c.trim().is_empty())),
+            ("continuation_wav", req.continuation_wav.is_some()),
+            ("continuation_latent", req.continuation_latent.is_some()),
+        ] {
+            ensure!(!given, "{name} needs an Irodori-TTS v5 model (this checkpoint is v4: use caption / ref_wav)");
+        }
+        let max_seconds = req.max_seconds.unwrap_or(30.0);
         let mut messages = Vec::new();
         let mut timings: Vec<(String, f64)> = Vec::new();
         let trace_stages = std::env::var_os("IRODORI_TRACE").is_some();
@@ -352,7 +445,7 @@ impl Tts {
         let steps = req.num_steps.unwrap_or_else(|| self.cfg.default_num_steps());
         ensure!(steps > 0, "num_steps must be > 0");
         ensure!(req.duration_scale > 0.0, "duration_scale must be > 0");
-        ensure!(req.min_seconds > 0.0 && req.max_seconds >= req.min_seconds, "bad min/max seconds");
+        ensure!(req.min_seconds > 0.0 && max_seconds >= req.min_seconds, "bad min/max seconds");
         let mut t0 = Instant::now();
 
         // --- テキスト・キャプション
@@ -377,7 +470,7 @@ impl Tts {
             let nb = bucket(n).min(cids[0].len());
             let cids = vec![cids[0][..nb].to_vec()];
             let cmask = vec![cmask[0][..nb].to_vec()];
-            let state = self.cond.encode_caption(&cids, &cmask);
+            let state = self.cond.encode_caption(&cids, &cmask)?;
             let mask_t = mask_tensor(&cmask, &self.device);
             (state, Some(mask_t))
         } else {
@@ -426,7 +519,7 @@ impl Tts {
         let sr = self.codec.sample_rate;
         let (latent_steps, target_samples) = if let Some(sec) = req.seconds {
             ensure!(sec > 0.0, "seconds must be > 0 when provided");
-            let clamped = sec.clamp(req.min_seconds, req.max_seconds);
+            let clamped = sec.clamp(req.min_seconds, max_seconds);
             if (clamped - sec).abs() > f64::EPSILON {
                 messages.push(trf!(
                     "warning: manual duration {sec:.3}s was clamped to {clamped:.3}s.",
@@ -468,7 +561,7 @@ impl Tts {
             if let Some(t) = trace.as_deref_mut() {
                 t.duration_log_frames = Some(pred);
             }
-            let frames = frames_from_log(pred, req.duration_scale, req.min_seconds, req.max_seconds, sr as usize, hop);
+            let frames = frames_from_log(pred, req.duration_scale, req.min_seconds, max_seconds, sr as usize, hop);
             let (predicted, seconds) = (pred.exp_m1(), (frames * hop) as f64 / sr as f64);
             messages.push(trf!(
                 "info: predicted duration frames={predicted:.1}, using_frames={frames} ({seconds:.3}s).",
@@ -491,6 +584,9 @@ impl Tts {
             speaker_mask,
             caption_state: caption_state.clone(),
             caption_mask,
+            style_state: None,
+            style_mask: None,
+            prefix: None,
         };
         let patch = self.cfg.latent_patch_size;
         let patched_steps = latent_steps.div_ceil(patch);
@@ -603,13 +699,13 @@ impl Tts {
 }
 
 /// 系列長を数段階に丸める(1.33〜1.5 倍刻み)。計算量の増加は最大 1.5 倍で、形状の種類は対数で済む。
-fn bucket(n: usize) -> usize {
+pub(crate) fn bucket(n: usize) -> usize {
     const STEPS: &[usize] = &[16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024];
     STEPS.iter().copied().find(|&b| b >= n).unwrap_or_else(|| n.div_ceil(256) * 256)
 }
 
 /// GPU のテンソルをホストへ読み戻す(デバイスの異常はパニックにせず `Err` で返す)。
-fn to_host<const D: usize>(t: Tensor<D>) -> Result<Vec<f32>> {
+pub(crate) fn to_host<const D: usize>(t: Tensor<D>) -> Result<Vec<f32>> {
     t.try_into_data()
         .map_err(|e| anyhow::anyhow!("GPU からの読み戻しに失敗しました: {e:?}"))?
         .convert::<f32>()
@@ -617,7 +713,7 @@ fn to_host<const D: usize>(t: Tensor<D>) -> Result<Vec<f32>> {
         .map_err(|e| anyhow::anyhow!("GPU からの読み戻しに失敗しました: {e:?}"))
 }
 
-fn mask_tensor(mask: &[Vec<bool>], device: &Device) -> Tensor<2> {
+pub(crate) fn mask_tensor(mask: &[Vec<bool>], device: &Device) -> Tensor<2> {
     let b = mask.len();
     let s = mask.first().map_or(0, Vec::len);
     let data: Vec<f32> = mask.iter().flat_map(|r| r.iter().map(|&x| if x { 1.0 } else { 0.0 })).collect();

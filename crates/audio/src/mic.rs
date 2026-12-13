@@ -234,7 +234,7 @@ where
     let mut tmp: Vec<f32> = Vec::new();
     device
         .build_input_stream(
-            config,
+            *config,
             move |data: &[T], _| {
                 tmp.clear();
                 tmp.extend(

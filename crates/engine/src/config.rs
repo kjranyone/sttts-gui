@@ -23,7 +23,7 @@ pub fn default_config() -> Value {
             // None で checkpoint 既定(MeanFlow: 4)
             "num_steps": null,
             // GPU に置く重みの精度。"fp32"(チェックポイントの値のまま)か "fp16"(GPU メモリ約 6 割。出力は少し変わる)
-            "precision": "fp32",
+            "precision": null,
             // 起動後(初回 configure 時)にモデルをロードして短文を数回合成しておく
             "warmup": true,
             // Irodori の SamplingRequest 項目を丸ごと上書きできる(duration_scale / seconds /
@@ -224,7 +224,7 @@ mod tests {
         let mut keys: Vec<&String> = cfg.as_object().unwrap().keys().collect();
         keys.sort();
         assert_eq!(keys, ["asr", "audio", "pipeline", "tts", "voice"]);
-        assert_eq!(cfg["tts"]["model"], "v4.1-small-mf");
+        assert_eq!(cfg["tts"]["model"], crate::tts::DEFAULT_TTS_MODEL);
         assert_eq!(cfg["pipeline"]["auto_speak"], true);
         assert_eq!(cfg["asr"]["engine"], "kotoba"); // 既定エンジンは変えない
         assert_eq!(cfg["tts"]["sampling"], json!({}));

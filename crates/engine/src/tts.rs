@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,13 +20,29 @@ use crate::config::get;
 use crate::util::lock;
 
 /// アプリが発話ごとに決める SamplingRequest 項目(`tts.sampling` では上書きさせない)
-pub const RESERVED_SAMPLING_KEYS: [&str; 9] =
-    ["text", "caption", "ref_wav", "ref_wavs", "ref_latent", "ref_latents", "ref_embed", "no_ref", "seed"];
+pub const RESERVED_SAMPLING_KEYS: [&str; 12] = [
+    "text",
+    "caption",
+    "voice_caption",
+    "style_caption",
+    "ref_wav",
+    "ref_wavs",
+    "ref_latent",
+    "ref_latents",
+    "ref_embed",
+    "no_ref",
+    "seed",
+    "continuation_latent",
+];
 
 /// 1 回の合成の指定
 pub struct TtsRequest<'a> {
     pub text: &'a str,
+    /// 声質の指示(どんな声か)
     pub caption: Option<&'a str>,
+    /// この発話の話し方(どう話すか)。v4 系は声質の後ろに重ねて 1 つの caption にし([`compose_caption`])、
+    /// v5 は話し方の caption として別に渡す
+    pub style: Option<&'a str>,
     pub ref_wavs: &'a [String],
     pub seed: Option<u64>,
     /// 既定(`tts.sampling`)に発話ごとの上書き(duration_scale 等)を重ねたもの
@@ -54,6 +70,7 @@ pub trait TtsEngine: Send + Sync {
     fn warmup(&self) -> Result<()> {
         Ok(())
     }
+
 }
 
 /// `tts.sampling` を検証する。予約キーはエラー(黙って捨てると効かない原因が追えない)。
@@ -81,6 +98,8 @@ pub enum SamplingKind {
     Bool,
     /// 決まった文字列のどれか
     Choice(&'static [&'static str]),
+    /// 自由な文字列(文、ファイルのパス)
+    Text,
 }
 
 /// `tts.sampling` で指定できる Irodori の項目(GUI はこの一覧から編集欄を作る)。
@@ -143,7 +162,11 @@ pub fn sampling_fields() -> Vec<SamplingField> {
         f(
             "max_seconds",
             tr!("Max (s)", "最長(秒)", "最长(秒)"),
-            tr!("Upper bound of the predicted length", "予測した長さの上限", "预测时长的上限"),
+            tr!(
+                "Upper bound of the predicted length (empty = the model's limit: 30 s for v4, 60 s for v5, which a value cannot exceed)",
+                "予測した長さの上限(空 = モデルの上限: v4 系は 30 秒、v5 は 60 秒で、指定してもそれを超えない)",
+                "预测时长的上限(空 = 模型上限:v4 系为 30 秒,v5 为 60 秒,指定值不能超过它)"
+            ),
             Float,
             d.max_seconds.into(),
         ),
@@ -239,11 +262,11 @@ pub fn sampling_fields() -> Vec<SamplingField> {
         ),
         f(
             "cfg_scale_caption",
-            tr!("Caption guidance (RF)", "キャプションの CFG(RF)", "描述 CFG(RF)"),
+            tr!("Caption guidance (v4 RF)", "キャプションの CFG(v4 系 RF)", "描述 CFG(v4 系 RF)"),
             tr!(
-                "How strongly to follow the caption (voice / style). RF models only",
-                "キャプション(声・話し方)にどれだけ強く従うか。RF のモデルのみ",
-                "遵循描述(声音、说话方式)的强度。仅 RF 模型"
+                "How strongly to follow the caption (voice / style). v4 RF models only (v5 has separate voice and style guidance)",
+                "キャプション(声・話し方)にどれだけ強く従うか。v4 系の RF のモデルのみ(v5 は声と話し方が別の項目)",
+                "遵循描述(声音、说话方式)的强度。仅 v4 系 RF 模型(v5 的声音与说话方式是单独的项)"
             ),
             Float,
             d.cfg_scale_caption.into(),
@@ -261,11 +284,11 @@ pub fn sampling_fields() -> Vec<SamplingField> {
         ),
         f(
             "cfg_scale",
-            tr!("All guidance (RF)", "CFG 一括(RF)", "CFG 统一(RF)"),
+            tr!("All guidance (v4 RF)", "CFG 一括(v4 系 RF)", "CFG 统一(v4 系 RF)"),
             tr!(
-                "If set, uses this value for text, caption and speaker guidance",
-                "指定するとテキスト・キャプション・話者の CFG をすべてこの値にする",
-                "指定后文本、描述、说话人的 CFG 都使用此值"
+                "If set, uses this value for text, caption and speaker guidance. v4 models only (an error on v5)",
+                "指定するとテキスト・キャプション・話者の CFG をすべてこの値にする。v4 系のみ(v5 ではエラー)",
+                "指定后文本、描述、说话人的 CFG 都使用此值。仅 v4 系(v5 会报错)"
             ),
             Float,
             d.cfg_scale.into(),
@@ -274,9 +297,9 @@ pub fn sampling_fields() -> Vec<SamplingField> {
             "cfg_guidance_mode",
             tr!("Guidance mode (RF)", "CFG のかけ方(RF)", "CFG 方式(RF)"),
             tr!(
-                "independent: each condition separately (default) / joint: all at once (equal scales) / alternating: one per step",
-                "independent: 条件ごと(既定)/ joint: まとめて(倍率をそろえる)/ alternating: 1 ステップに 1 つずつ",
-                "independent:逐个条件(默认)/ joint:一起(倍率需相同)/ alternating:每步一个"
+                "independent: each condition separately (default) / joint: all at once (equal scales; v4 only) / alternating: one per step",
+                "independent: 条件ごと(既定)/ joint: まとめて(倍率をそろえる。v4 系のみ)/ alternating: 1 ステップに 1 つずつ",
+                "independent:逐个条件(默认)/ joint:一起(倍率需相同,仅 v4 系)/ alternating:每步一个"
             ),
             Choice(&irodori::sampler::CfgGuidanceMode::NAMES),
             d.cfg_guidance_mode.name().into(),
@@ -298,6 +321,127 @@ pub fn sampling_fields() -> Vec<SamplingField> {
             tr!("Upper bound of the guidance range", "CFG をかける範囲の上限", "施加 CFG 范围的上限"),
             Float,
             d.cfg_max_t.into(),
+        ),
+        f(
+            "cfg_scale_voice",
+            tr!("Voice caption guidance (v5 RF)", "声の caption の CFG(v5 RF)", "声音描述 CFG(v5 RF)"),
+            tr!(
+                "How strongly to follow the voice caption (used when there is no reference audio). v5 RF models only",
+                "声の caption(参照音声が無いときに使う)にどれだけ強く従うか。v5 の RF のモデルのみ",
+                "遵循声音描述(无参考音频时使用)的强度。仅 v5 RF 模型"
+            ),
+            Float,
+            d.cfg_scale_voice.into(),
+        ),
+        f(
+            "cfg_scale_style",
+            tr!("Style guidance (v5 RF)", "話し方の CFG(v5 RF)", "说话方式 CFG(v5 RF)"),
+            tr!(
+                "How strongly to follow the delivery (style) of the utterance. v5 RF models only",
+                "発話の話し方にどれだけ強く従うか。v5 の RF のモデルのみ",
+                "遵循发话说话方式的强度。仅 v5 RF 模型"
+            ),
+            Float,
+            d.cfg_scale_style.into(),
+        ),
+        f(
+            "cfg_scale_tag",
+            tr!("Tag guidance (v5 RF)", "タグの CFG(v5 RF)", "标签 CFG(v5 RF)"),
+            tr!(
+                "How strongly to follow the tags written in the text ([...] and <whisper> etc.). v5 RF models only",
+                "テキストに書いたタグ([...] や <whisper> など)にどれだけ強く従うか。v5 の RF のモデルのみ",
+                "遵循文本中标签([...]、<whisper> 等)的强度。仅 v5 RF 模型"
+            ),
+            Float,
+            d.cfg_scale_tag.into(),
+        ),
+        f(
+            "cfg_min_t_voice",
+            tr!("Voice guidance from t (v5 RF)", "声の CFG をかける t の下限(v5 RF)", "施加声音 CFG 的 t 下限(v5 RF)"),
+            tr!(
+                "The voice caption is guided while the time t is between this and the upper bound",
+                "時刻 t がこれと上限の間のステップだけ声の caption の CFG をかける",
+                "仅在时刻 t 介于此值与上限之间时施加声音描述的 CFG"
+            ),
+            Float,
+            d.cfg_min_t_voice.into(),
+        ),
+        f(
+            "cfg_min_t_style",
+            tr!("Style guidance from t (v5 RF)", "話し方の CFG をかける t の下限(v5 RF)", "施加说话方式 CFG 的 t 下限(v5 RF)"),
+            tr!(
+                "The style is guided while the time t is between this and the upper bound",
+                "時刻 t がこれと上限の間のステップだけ話し方の CFG をかける",
+                "仅在时刻 t 介于此值与上限之间时施加说话方式的 CFG"
+            ),
+            Float,
+            d.cfg_min_t_style.into(),
+        ),
+        f(
+            "cfg_min_t_tag",
+            tr!("Tag guidance from t (v5 RF)", "タグの CFG をかける t の下限(v5 RF)", "施加标签 CFG 的 t 下限(v5 RF)"),
+            tr!(
+                "Tags are guided while the time t is between this and the upper bound (never earlier than the text guidance)",
+                "時刻 t がこれと上限の間のステップだけタグの CFG をかける(テキストの CFG の範囲より広くはならない)",
+                "仅在时刻 t 介于此值与上限之间时施加标签的 CFG(不会超出文本 CFG 的范围)"
+            ),
+            Float,
+            d.cfg_min_t_tag.into(),
+        ),
+        f(
+            "max_text_len",
+            tr!("Text token limit (v5)", "テキストのトークン数の上限(v5)", "文本 token 上限(v5)"),
+            tr!(
+                "Longer text is an error, not cut (empty = the model's limit)",
+                "これより長いテキストは切り詰めずエラーにする(空 = モデルの上限)",
+                "超过此长度的文本会报错而不是截断(空 = 模型上限)"
+            ),
+            Int,
+            d.max_text_len.into(),
+        ),
+        f(
+            "max_voice_len",
+            tr!("Voice caption token limit (v5)", "声の caption のトークン数の上限(v5)", "声音描述 token 上限(v5)"),
+            tr!(
+                "A longer voice caption is an error, not cut (empty = the model's limit)",
+                "これより長い声の caption は切り詰めずエラーにする(空 = モデルの上限)",
+                "超过此长度的声音描述会报错而不是截断(空 = 模型上限)"
+            ),
+            Int,
+            d.max_voice_len.into(),
+        ),
+        f(
+            "max_style_len",
+            tr!("Style token limit (v5)", "話し方のトークン数の上限(v5)", "说话方式 token 上限(v5)"),
+            tr!(
+                "A longer style is an error, not cut (empty = the model's limit)",
+                "これより長い話し方は切り詰めずエラーにする(空 = モデルの上限)",
+                "超过此长度的说话方式会报错而不是截断(空 = 模型上限)"
+            ),
+            Int,
+            d.max_style_len.into(),
+        ),
+        f(
+            "original_text",
+            tr!("Preceding text (v5 continuation)", "直前の文(v5 の続きの生成)", "前文(v5 续写)"),
+            tr!(
+                "With continuation_wav: the text spoken in the preceding audio. The model then generates the text as its continuation (same voice and flow)",
+                "continuation_wav と組で指定する: 直前の音声で読まれた文。モデルはテキストをその続きとして生成する(声と流れを引き継ぐ)",
+                "与 continuation_wav 一起指定:前一段音频所读的文字。模型会把文本作为其后续生成(延续声音与语流)"
+            ),
+            Text,
+            d.original_text.clone().into(),
+        ),
+        f(
+            "continuation_wav",
+            tr!("Preceding audio (v5 continuation)", "直前の音声(v5 の続きの生成)", "前一段音频(v5 续写)"),
+            tr!(
+                "With original_text: path of the audio (WAV / FLAC) to continue. It and the new audio together fit in 60 s",
+                "original_text と組で指定する: 続きを作る元の音声(WAV / FLAC)のパス。新しい音声と合わせて 60 秒に収まる分を使う",
+                "与 original_text 一起指定:要续写的音频(WAV / FLAC)路径。与新音频合计不超过 60 秒的部分会被使用"
+            ),
+            Text,
+            Value::Null,
         ),
         f(
             "truncation_factor",
@@ -439,9 +583,8 @@ pub struct IrodoriTts {
 
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct RefKey {
-    path: PathBuf,
-    len: u64,
-    mtime_ns: u128,
+    /// 参照音声ごとの (パス, 大きさ, 更新時刻)。v5 は複数本をこの順につなぐ
+    files: Vec<(PathBuf, u64, u128)>,
     max_ref_seconds_bits: Option<u64>,
     normalize_db_bits: Option<u32>,
     ensure_max: bool,
@@ -458,6 +601,9 @@ pub struct TtsModel {
     pub label: &'static str,
     /// MeanFlow(数ステップ)か RF(40 ステップ + CFG)か
     pub meanflow: bool,
+    /// v5 か。表現はテキストのタグで指示し(絵文字は使わない)、声の caption と話し方が別の入力で、
+    /// 声の caption は参照音声と同時に使えない
+    pub v5: bool,
     /// モデルの重みのダウンロード量(MB。コーデックと透かしは全モデル共通で別)
     pub download_mb: u32,
     /// 特徴(今の表示言語)
@@ -470,13 +616,70 @@ pub struct TtsModel {
 const GEMMA_TERMS: (&str, &str) = ("Gemma Terms of Use", "https://ai.google.dev/gemma/terms");
 
 /// 既定のモデル
-pub const DEFAULT_TTS_MODEL: &str = "v4.1-small-mf";
+pub const DEFAULT_TTS_MODEL: &str = "v5-small-mf";
 
 /// Rust 版 Irodori が扱えるモデルの一覧
 pub fn tts_models() -> Vec<TtsModel> {
     vec![
         TtsModel {
             alias: DEFAULT_TTS_MODEL,
+            repo: "Aratako/Irodori-TTS-v5-Small-MF",
+            weights: irodori::pipeline::MODEL_WEIGHTS,
+            label: tr!(
+                "Irodori v5 Small MeanFlow (tags, fast, for conversation)",
+                "Irodori v5 Small MeanFlow(タグで演技を指示・高速・会話向け)",
+                "Irodori v5 Small MeanFlow(用标签指示表演,高速、适合对话)"
+            ),
+            meanflow: true,
+            v5: true,
+            download_mb: 4777,
+            summary: tr!(
+                "MeanFlow, 4 steps: v5 Small distilled for speed, for live conversation (default). Delivery is written as tags in the text ([cheerful, animated], <whisper>…</whisper>), with a separate style for the whole utterance. It cannot design a voice from a caption (use reference audio, or no voice at all)",
+                "MeanFlow、4 ステップ。v5 Small を高速化した蒸留版で、会話向け(既定)。演技はテキストのタグ([cheerful, animated]、<whisper>…</whisper>)で書き、発話全体の話し方は別に指定する。caption から声を作ることはできない(参照音声を使うか、声を指定しない)",
+                "MeanFlow,4 步。v5 Small 的加速蒸馏版,适合对话(默认)。表演用文本中的标签([cheerful, animated]、<whisper>…</whisper>)书写,整句的说话方式另行指定。不能根据描述设计声音(请使用参考音频,或不指定声音)"
+            ),
+            license: None,
+        },
+        TtsModel {
+            alias: "v5-small",
+            repo: "Aratako/Irodori-TTS-v5-Small",
+            weights: irodori::pipeline::MODEL_WEIGHTS,
+            label: tr!(
+                "Irodori v5 Small RF (tags, most expressive, slow)",
+                "Irodori v5 Small RF(タグで演技を指示・最も表現豊か・低速)",
+                "Irodori v5 Small RF(用标签指示表演,表现力最强,低速)"
+            ),
+            meanflow: false,
+            v5: true,
+            download_mb: 4748,
+            summary: tr!(
+                "RF, 40 steps with guidance, 1.2B parameters. Delivery is written as tags in the text ([cheerful, animated], <whisper>…</whisper>) instead of emoji, with a separate style for the whole utterance; up to 60 s per chunk. A voice is either reference audio or a caption, not both. About 20x the computation of the MeanFlow version: for sttts-say and other offline use",
+                "RF、40 ステップ + CFG、12 億パラメータ。演技は絵文字ではなくテキストのタグ([cheerful, animated]、<whisper>…</whisper>)で書き、発話全体の話し方は別に指定する。1 チャンク最長 60 秒。声は参照音声か caption のどちらか一方で決める。計算量は MeanFlow 版の約 20 倍。sttts-say などリアルタイムでない用途向け",
+                "RF,40 步 + CFG,12 亿参数。表演不用表情符号,而是用文本中的标签([cheerful, animated]、<whisper>…</whisper>)书写,整句的说话方式另行指定。每块最长 60 秒。声音由参考音频或描述二选一决定。计算量约为 MeanFlow 版的 20 倍,适合 sttts-say 等非实时用途"
+            ),
+            license: None,
+        },
+        TtsModel {
+            alias: "v5-small-int8",
+            repo: "Aratako/Irodori-TTS-v5-Small-Quantized",
+            weights: "int8-weight-only/model.safetensors",
+            label: tr!(
+                "Irodori v5 Small RF int8 (tags, for GPUs with little memory)",
+                "Irodori v5 Small RF int8(タグで演技を指示・GPU メモリが少ない環境向け)",
+                "Irodori v5 Small RF int8(用标签指示表演,适合显存较少的环境)"
+            ),
+            meanflow: false,
+            v5: true,
+            download_mb: 1421,
+            summary: tr!(
+                "v5 Small (RF) with int8 weights: about a quarter of the GPU memory and download for its main layers, slightly less accurate than the full model",
+                "v5 Small(RF)の重みを int8 にしたもの。主な層の GPU メモリとダウンロード量が約 1/4 になる代わりに、元のモデルよりわずかに精度が落ちる",
+                "将 v5 Small(RF)的权重量化为 int8。主要层的显存与下载量约为四分之一,精度略低于原模型"
+            ),
+            license: None,
+        },
+        TtsModel {
+            alias: "v4.1-small-mf",
             repo: "Aratako/Irodori-TTS-v4.1-Small-MF",
             weights: irodori::pipeline::MODEL_WEIGHTS,
             label: tr!(
@@ -485,11 +688,12 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Small MeanFlow(高速、适合对话)"
             ),
             meanflow: true,
+            v5: false,
             download_mb: 3093,
             summary: tr!(
-                "MeanFlow, 4 steps. Fast enough for live conversation (default)",
-                "MeanFlow、4 ステップ。会話に使える速さ(既定)",
-                "MeanFlow,4 步。速度足以用于实时对话(默认)"
+                "MeanFlow, 4 steps. The previous default: emoji in the text instead of tags, smaller download and less GPU memory than v5",
+                "MeanFlow、4 ステップ。以前の既定。演技はタグではなく絵文字で書く。v5 よりダウンロードと GPU メモリが小さい",
+                "MeanFlow,4 步。以前的默认模型。表演用表情符号而非标签书写。下载量与显存比 v5 小"
             ),
             license: None,
         },
@@ -503,6 +707,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Small RF(高质量、低速)"
             ),
             meanflow: false,
+            v5: false,
             download_mb: 3064,
             summary: tr!(
                 "RF, 40 steps with guidance (CFG). Better kanji reading and voice cloning than MeanFlow, but about 20x the computation: for sttts-say and other offline use",
@@ -521,6 +726,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Small RF int8(适合显存较少的环境)"
             ),
             meanflow: false,
+            v5: false,
             download_mb: 914,
             summary: tr!(
                 "v4.1 Small (RF) with int8 weights: about a quarter of the GPU memory and download for its main layers, slightly less accurate than the full model",
@@ -539,6 +745,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Anime RF(动漫风格的声音)"
             ),
             meanflow: false,
+            v5: false,
             download_mb: 3064,
             summary: tr!(
                 "v4.1 Small (RF) fine-tuned on anime-style speech by phasefield-audio. Its training data was annotated separately, so captions and emoji may act differently from v4.1 Small",
@@ -557,6 +764,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Anime RF int8(动漫风格,适合显存较少的环境)"
             ),
             meanflow: false,
+            v5: false,
             download_mb: 914,
             summary: tr!(
                 "v4.1 Anime with int8 weights: about a quarter of the GPU memory and download for its main layers, slightly less accurate than the full model",
@@ -571,6 +779,7 @@ pub fn tts_models() -> Vec<TtsModel> {
             weights: irodori::pipeline::MODEL_WEIGHTS,
             label: tr!("Irodori v4 Large RF (highest quality, needs a large GPU)", "Irodori v4 Large RF(最高品質・大容量の GPU 向け)", "Irodori v4 Large RF(最高质量,需大显存 GPU)"),
             meanflow: false,
+            v5: false,
             download_mb: 13153,
             summary: tr!(
                 "RF, 3.3B parameters. Follows captions (voice design) and long reference audio best; kanji reading is about the same as v4.1 Small. Needs about 16 GB of GPU memory",
@@ -585,6 +794,7 @@ pub fn tts_models() -> Vec<TtsModel> {
             weights: "int8-weight-only/model.safetensors",
             label: tr!("Irodori v4 Large RF int8 (high quality, mid-range GPUs)", "Irodori v4 Large RF int8(高品質・中程度の GPU 向け)", "Irodori v4 Large RF int8(高质量,适合中端 GPU)"),
             meanflow: false,
+            v5: false,
             download_mb: 3840,
             summary: tr!(
                 "v4 Large with int8 weights: about a third of the GPU memory and download, slightly less accurate than the full model",
@@ -620,10 +830,39 @@ pub fn tts_model(alias: &str) -> Result<TtsModel> {
     )
 }
 
-/// `tts.precision`: GPU に置く重みの精度。既定(未指定)は `fp32`(チェックポイントの値のまま)、`fp16` で全結合の重みを 16 ビットで置く
+/// 設定で選ばれているモデルが v5 か(未知の別名は v4 系として扱う。モデルの誤りは読み込みで知らせる)。
+/// 発話を組み立てる側が、表現の書き方(絵文字かタグか)を決めるのに使う
+pub fn model_is_v5(alias: &str) -> bool {
+    tts_models().iter().any(|m| m.alias == alias && m.v5)
+}
+
+/// v5 の話し方の caption。文(「。」で終わる)はそのまま、短い言い回し(「囁くように」)は v4 系の caption と同じ
+/// 「話し方は…。」の形にする
+pub fn style_caption(style: &str) -> String {
+    let style = style.trim();
+    if style.ends_with('。') || style.ends_with('.') { style.to_string() } else { format!("話し方は{style}。") }
+}
+
+/// v5 へ渡す (声の caption, 話し方の caption)。
+///
+/// v5 の声は参照音声か声の caption のどちらか一方で決まり、MeanFlow 版は声の caption を使えない。アプリの caption
+/// (GUI の「話し方」欄、声のファイルの caption)は v4 系では 1 つの caption として声と話し方の両方に効いていたので、
+/// 声の caption として渡せるとき(参照音声が無く、RF のモデル)だけ声に使い、それ以外は v4 系と同じ文
+/// ([`compose_caption`])を話し方の caption にする(捨てない)。
+pub fn v5_captions(caption: Option<&str>, style: Option<&str>, has_reference: bool, meanflow: bool) -> (Option<String>, Option<String>) {
+    match caption {
+        Some(c) if !has_reference && !meanflow => (Some(c.to_string()), style.map(style_caption)),
+        Some(_) => (None, crate::performance::compose_caption(caption, style)),
+        None => (None, style.map(style_caption)),
+    }
+}
+
+/// `tts.precision`: GPU に置く重みの精度。`fp32` はチェックポイントの値のまま、`fp16` は全結合の重みを 16 ビットで置く。
+/// 既定(未指定)はモデルで決まる: v5 は `fp16`(caption 専用のバックボーンを持つぶん GPU メモリを多く使い、fp32 では
+/// 専用メモリからあふれて数十倍遅くなりやすい)、v4 系は `fp32`
 pub fn tts_precision(cfg: &Value) -> Result<Precision> {
     match get(cfg, "tts", "precision") {
-        Value::Null => Ok(Precision::F32),
+        Value::Null => Ok(if model_is_v5(crate::say::current_model(cfg)) { Precision::F16 } else { Precision::F32 }),
         v => match v.as_str() {
             Some("fp16") => Ok(Precision::F16),
             Some("fp32") => Ok(Precision::F32),
@@ -672,16 +911,19 @@ impl IrodoriTts {
         Ok(Self { model_id: model_id.to_string(), tts, num_steps, ref_cache: Mutex::new(HashMap::new()) })
     }
 
-    fn ref_latent(&self, path: &Path, req: &irodori::pipeline::SamplingRequest, messages: &mut Vec<String>) -> Result<irodori::Tensor<3>> {
-        let meta = std::fs::metadata(path).with_context(|| {
-            let path = path.display();
-            trf!("Cannot open the reference audio: {path}", "参照音声を開けません: {path}", "无法打开参考音频:{path}")
-        })?;
-        let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    /// 参照音声(v5 は複数本をこの順につなぐ)の符号化済み潜在
+    fn ref_latent(&self, paths: &[PathBuf], req: &irodori::pipeline::SamplingRequest, messages: &mut Vec<String>) -> Result<irodori::Tensor<3>> {
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let meta = std::fs::metadata(path).with_context(|| {
+                let path = path.display();
+                trf!("Cannot open the reference audio: {path}", "参照音声を開けません: {path}", "无法打开参考音频:{path}")
+            })?;
+            let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            files.push((path.clone(), meta.len(), mtime_ns));
+        }
         let key = RefKey {
-            path: path.to_path_buf(),
-            len: meta.len(),
-            mtime_ns,
+            files,
             max_ref_seconds_bits: req.max_ref_seconds.map(f64::to_bits),
             normalize_db_bits: req.ref_normalize_db.map(f32::to_bits),
             ensure_max: req.ref_ensure_max,
@@ -689,7 +931,7 @@ impl IrodoriTts {
         if let Some(l) = lock(&self.ref_cache).get(&key) {
             return Ok(l.clone());
         }
-        let latent = self.tts.encode_reference(path, req, messages)?;
+        let latent = self.tts.encode_references(paths, req, messages)?;
         let mut cache = lock(&self.ref_cache);
         if cache.len() >= REF_CACHE_MAX {
             cache.clear();
@@ -727,6 +969,19 @@ pub fn apply_sampling(req: &mut irodori::pipeline::SamplingRequest, sampling: &M
         })
     };
     let opt_f64 = |k: &str, v: &Value| if v.is_null() { Ok(None) } else { f64_of(k, v).map(Some) };
+    let opt_usize = |k: &str, v: &Value| if v.is_null() { Ok(None) } else { usize_of(k, v).map(Some) };
+    let opt_text = |k: &str, v: &Value| match v {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(anyhow!(
+            "{}",
+            trf!(
+                "tts.sampling.{k} must be a string: {v}",
+                "tts.sampling.{k} は文字列で指定してください: {v}",
+                "tts.sampling.{k} 必须是字符串:{v}"
+            )
+        )),
+    };
     let choice_of = |k: &str, v: &Value, names: &[&str]| {
         v.as_str().filter(|s| names.contains(&s.trim().to_ascii_lowercase().as_str())).map(|s| s.trim().to_ascii_lowercase()).ok_or_else(|| {
             let names = names.join(" / ");
@@ -758,7 +1013,7 @@ pub fn apply_sampling(req: &mut irodori::pipeline::SamplingRequest, sampling: &M
             "duration_scale" => req.duration_scale = f64_of(k, v)?,
             "seconds" => req.seconds = if v.is_null() { None } else { Some(f64_of(k, v)?) },
             "min_seconds" => req.min_seconds = f64_of(k, v)?,
-            "max_seconds" => req.max_seconds = f64_of(k, v)?,
+            "max_seconds" => req.max_seconds = opt_f64(k, v)?,
             "max_ref_seconds" => req.max_ref_seconds = if v.is_null() { None } else { Some(f64_of(k, v)?) },
             "ref_normalize_db" => req.ref_normalize_db = if v.is_null() { None } else { Some(f64_of(k, v)? as f32) },
             "ref_ensure_max" => req.ref_ensure_max = bool_of(k, v)?,
@@ -777,6 +1032,17 @@ pub fn apply_sampling(req: &mut irodori::pipeline::SamplingRequest, sampling: &M
             }
             "cfg_min_t" => req.cfg_min_t = f64_of(k, v)?,
             "cfg_max_t" => req.cfg_max_t = f64_of(k, v)?,
+            "cfg_scale_voice" => req.cfg_scale_voice = f64_of(k, v)?,
+            "cfg_scale_style" => req.cfg_scale_style = f64_of(k, v)?,
+            "cfg_scale_tag" => req.cfg_scale_tag = f64_of(k, v)?,
+            "cfg_min_t_voice" => req.cfg_min_t_voice = f64_of(k, v)?,
+            "cfg_min_t_style" => req.cfg_min_t_style = f64_of(k, v)?,
+            "cfg_min_t_tag" => req.cfg_min_t_tag = f64_of(k, v)?,
+            "max_text_len" => req.max_text_len = opt_usize(k, v)?,
+            "max_voice_len" => req.max_voice_len = opt_usize(k, v)?,
+            "max_style_len" => req.max_style_len = opt_usize(k, v)?,
+            "original_text" => req.original_text = opt_text(k, v)?,
+            "continuation_wav" => req.continuation_wav = opt_text(k, v)?.map(PathBuf::from),
             "truncation_factor" => req.truncation_factor = opt_f64(k, v)?,
             "rescale_k" => req.rescale_k = opt_f64(k, v)?,
             "rescale_sigma" => req.rescale_sigma = opt_f64(k, v)?,
@@ -816,27 +1082,33 @@ impl TtsEngine for IrodoriTts {
 
     fn synthesize(&self, req: &TtsRequest) -> Result<TtsOutput> {
         let t0 = Instant::now();
-        let mut sr = irodori::pipeline::SamplingRequest {
-            text: req.text.to_string(),
-            caption: req.caption.map(str::to_string),
-            seed: req.seed,
-            ..Default::default()
-        };
+        let v5 = self.tts.is_v5();
+        fn filled(s: Option<&str>) -> Option<&str> {
+            s.map(str::trim).filter(|s| !s.is_empty())
+        }
+        let (voice, style) = (filled(req.caption), filled(req.style));
+        let mut sr = irodori::pipeline::SamplingRequest { text: req.text.to_string(), seed: req.seed, ..Default::default() };
         if let Some(n) = self.num_steps {
             sr.num_steps = Some(n);
         }
         apply_sampling(&mut sr, req.sampling)?;
         let mut stages: BTreeMap<String, f64> = BTreeMap::new();
         let mut messages = Vec::new();
-        // Irodori は参照音声を 1 本の話者条件として使う(複数指定のときは先頭)
-        match req.ref_wavs.first() {
-            Some(path) => {
-                let r0 = Instant::now();
-                sr.ref_latent = Some(self.ref_latent(Path::new(path), &sr, &mut messages)?);
-                sr.ref_wav = Some(PathBuf::from(path));
-                stages.insert("ref_latent_cache".into(), round1(r0.elapsed().as_secs_f64() * 1000.0));
-            }
-            None => sr.no_ref = true,
+        // v4 系は参照音声を 1 本の話者条件として使う(複数指定のときは先頭)。v5 は全部をこの順につなぐ
+        let refs: Vec<PathBuf> = req.ref_wavs.iter().take(if v5 { usize::MAX } else { 1 }).map(PathBuf::from).collect();
+        if refs.is_empty() {
+            sr.no_ref = true;
+        } else {
+            let r0 = Instant::now();
+            sr.ref_latent = Some(self.ref_latent(&refs, &sr, &mut messages)?);
+            stages.insert("ref_latent_cache".into(), round1(r0.elapsed().as_secs_f64() * 1000.0));
+        }
+        if v5 {
+            let (voice, style) = v5_captions(voice, style, !refs.is_empty(), self.tts.is_meanflow());
+            sr.voice_caption = voice;
+            sr.style_caption = style;
+        } else {
+            sr.caption = crate::performance::compose_caption(req.caption, req.style);
         }
         let out = self.tts.synthesize(&sr)?;
         let gen_ms = t0.elapsed().as_millis() as u64;
@@ -1013,8 +1285,13 @@ mod tests {
 
     #[test]
     fn precision_defaults_to_fp32_and_rejects_unknown_values() {
-        assert_eq!(tts_precision(&json!({})).unwrap(), Precision::F32);
-        assert_eq!(tts_precision(&crate::config::default_config()).unwrap(), Precision::F32);
+        // 未指定はモデルで決まる: 既定の v5 は fp16、v4 系は fp32
+        assert_eq!(tts_precision(&json!({})).unwrap(), Precision::F16);
+        assert_eq!(tts_precision(&crate::config::default_config()).unwrap(), Precision::F16);
+        assert_eq!(tts_precision(&json!({"tts": {"model": "v5-small"}})).unwrap(), Precision::F16);
+        assert_eq!(tts_precision(&json!({"tts": {"model": "v4.1-small-mf"}})).unwrap(), Precision::F32);
+        assert_eq!(tts_precision(&json!({"tts": {"model": "v4.1-small-mf", "precision": "fp16"}})).unwrap(), Precision::F16);
+        assert_eq!(tts_precision(&json!({"tts": {"model": "v5-small-mf", "precision": "fp32"}})).unwrap(), Precision::F32);
         assert_eq!(tts_precision(&json!({"tts": {"precision": "fp16"}})).unwrap(), Precision::F16);
         assert_eq!(precision_name(tts_precision(&json!({"tts": {"precision": "fp32"}})).unwrap()), "fp32");
         for bad in [json!("bf16"), json!("FP32"), json!(16)] {
@@ -1081,6 +1358,7 @@ mod tests {
                 SamplingKind::Float => json!(1.5),
                 SamplingKind::Bool => json!(!f.default.as_bool().unwrap()),
                 SamplingKind::Choice(names) => json!(names[names.len() - 1]),
+                SamplingKind::Text => json!("前の文"),
             };
             apply_sampling(&mut req, &map(json!({ f.key: value }))).unwrap_or_else(|e| panic!("{}: {e}", f.key));
             if f.null_label.is_some() || f.default.is_null() {
@@ -1092,10 +1370,40 @@ mod tests {
     }
 
     #[test]
+    fn v5_models_and_style_caption() {
+        for alias in ["v5-small", "v5-small-mf", "v5-small-int8"] {
+            assert!(model_is_v5(alias), "{alias}");
+        }
+        assert!(model_is_v5(DEFAULT_TTS_MODEL) && tts_model(DEFAULT_TTS_MODEL).unwrap().meanflow);
+        assert!(!model_is_v5("v4.1-small-mf") && !model_is_v5("v4-large") && !model_is_v5("unknown"));
+        assert!(tts_model("v5-small-mf").unwrap().meanflow && !tts_model("v5-small").unwrap().meanflow);
+        // 短い言い回しは v4 系の caption と同じ形に、文はそのまま
+        assert_eq!(style_caption("囁くように"), "話し方は囁くように。");
+        assert_eq!(style_caption(" 落ち着いた丁寧な話し方。一定のペースで語る。 "), "落ち着いた丁寧な話し方。一定のペースで語る。");
+        // 参照音声なしの RF だけ、caption を声の caption にする。それ以外は話し方の caption に回す(捨てない)
+        let (c, st) = (Some("低めの女性の声"), Some("囁くように"));
+        assert_eq!(v5_captions(c, st, false, false), (Some("低めの女性の声".into()), Some("話し方は囁くように。".into())));
+        for (has_reference, meanflow) in [(true, false), (true, true), (false, true)] {
+            assert_eq!(v5_captions(c, st, has_reference, meanflow), (None, Some("低めの女性の声。話し方は囁くように。".into())));
+            assert_eq!(v5_captions(c, None, has_reference, meanflow), (None, Some("低めの女性の声".into())));
+        }
+        assert_eq!(v5_captions(None, st, true, true), (None, Some("話し方は囁くように。".into())));
+        assert_eq!(v5_captions(None, None, false, false), (None, None));
+        // v5 の入力は tts.sampling で指定でき、発話ごとにアプリが決めるものは拒否する
+        let mut req = irodori::pipeline::SamplingRequest::default();
+        apply_sampling(&mut req, &map(json!({"cfg_scale_tag": 4.0, "max_seconds": 45.0, "original_text": "前の文。", "continuation_wav": "prev.wav"}))).unwrap();
+        assert_eq!((req.cfg_scale_tag, req.max_seconds), (4.0, Some(45.0)));
+        assert_eq!((req.original_text.as_deref(), req.continuation_wav), (Some("前の文。"), Some(PathBuf::from("prev.wav"))));
+        for key in ["voice_caption", "style_caption", "continuation_latent"] {
+            assert!(check_sampling_overrides(&map(json!({ key: "x" }))).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn mock_tts_rtf_simulation() {
         let tts = MockTts::new("m", 0.0, 0.1);
         let text = "あ".repeat(20); // 0.4 + 1.8 = 2.2 秒 → 合成 ≈ 220ms
-        let r = tts.synthesize(&TtsRequest { text: &text, caption: None, ref_wavs: &[], seed: None, sampling: &Map::new() }).unwrap();
+        let r = tts.synthesize(&TtsRequest { text: &text, caption: None, style: None, ref_wavs: &[], seed: None, sampling: &Map::new() }).unwrap();
         assert!((180..400).contains(&r.gen_ms), "{}", r.gen_ms);
         assert!(r.sample_rate > 0 && !r.wav.is_empty());
     }

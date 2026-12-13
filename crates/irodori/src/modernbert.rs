@@ -99,6 +99,12 @@ fn rope_table(seq: usize, head_dim: usize, theta: f64, dev: &Device) -> (Tensor<
 
 impl ModernBert {
     pub fn load(w: &Weights, dev: &Device) -> Result<Self> {
+        Self::load_prefixed(w, PREFIX, dev)
+    }
+
+    /// `prefix` の下の重みを読む(v5 はテキスト用 `pretrained_text_backbone.backbone` と、caption 用
+    /// `pretrained_caption_backbone.backbone` の 2 つを持つ。構造の記述 `text_encoder_config_json` は共通)
+    pub fn load_prefixed(w: &Weights, prefix: &str, dev: &Device) -> Result<Self> {
         let cfg: Value = serde_json::from_str(
             w.metadata("text_encoder_config_json").context("text_encoder_config_json metadata missing")?,
         )
@@ -131,8 +137,8 @@ impl ModernBert {
             bail!("layer_types has {} entries for {n_layers} layers", layer_types.len());
         }
 
-        let t1 = |name: &str| w.tensor::<1>(&format!("{PREFIX}.{name}"), dev);
-        let t2t = |name: &str| Linear::weight(w, &format!("{PREFIX}.{name}"), dev);
+        let t1 = |name: &str| w.tensor::<1>(&format!("{prefix}.{name}"), dev);
+        let t2t = |name: &str| Linear::weight(w, &format!("{prefix}.{name}"), dev);
         let mut layers = Vec::with_capacity(n_layers);
         for (i, ty) in layer_types.iter().enumerate() {
             layers.push(Layer {
@@ -149,7 +155,7 @@ impl ModernBert {
                 },
             });
         }
-        let (emb_shape, emb) = w.f32_vec(&format!("{PREFIX}.embeddings.tok_embeddings.weight"))?;
+        let (emb_shape, emb) = w.f32_vec(&format!("{prefix}.embeddings.tok_embeddings.weight"))?;
         let vocab = emb_shape[0];
         Ok(Self {
             hidden,

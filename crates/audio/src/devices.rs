@@ -91,13 +91,13 @@ fn list(dir: Direction) -> Vec<DeviceInfo> {
             };
             let Ok(cfg) = cfg else { continue };
             // ASIO のチャンネル情報は、このデバイス(= ドライバのロード)が生きている間に問い合わせる
-            let channels = if is_asio_host(id.0) {
+            let channels = if is_asio_host(id.host()) {
                 asio_channel_names(dir == Direction::Input, cfg.channels())
             } else {
                 Vec::new()
             };
             out.push(DeviceInfo {
-                host: host_label(id.0),
+                host: host_label(id.host()),
                 name: desc.name().to_string(),
                 is_default: default_id.as_ref() == Some(&id),
                 id: id.to_string(),
@@ -116,19 +116,25 @@ fn host_label(host: cpal::HostId) -> String {
 /// 現在ロード中の ASIO ドライバのチャンネル名。名前が取れないチャンネルは `Ch N` とする。
 #[cfg(windows)]
 fn asio_channel_names(input: bool, count: u16) -> Vec<String> {
-    use asio_sys::bindings::asio_import as ai;
+    // asio-sys は SDK の関数をそのまま公開していない(チャンネル名を返す API も無い)ので、asio-sys がリンクする
+    // SDK の `ASIOGetChannelInfo` を自前で宣言して呼ぶ。構造体は SDK の `ASIOChannelInfo`(asio.h。4 バイト詰め)と同じ並び
+    #[repr(C, packed(4))]
+    struct ChannelInfo {
+        channel: i32,
+        is_input: i32,
+        is_active: i32,
+        channel_group: i32,
+        sample_type: i32,
+        name: [std::os::raw::c_char; 32],
+    }
+    unsafe extern "C" {
+        fn ASIOGetChannelInfo(info: *mut ChannelInfo) -> i32;
+    }
     (0..count)
         .map(|ch| {
-            let mut info = ai::ASIOChannelInfo {
-                channel: ch.into(),
-                isInput: input.into(),
-                isActive: 0,
-                channelGroup: 0,
-                type_: 0,
-                name: [0; 32],
-            };
+            let mut info = ChannelInfo { channel: ch.into(), is_input: input.into(), is_active: 0, channel_group: 0, sample_type: 0, name: [0; 32] };
             // SAFETY: ドライバは呼び出し元のデバイスが保持している間ロード済み。info は有効な領域
-            let ok = unsafe { ai::ASIOGetChannelInfo(&mut info) } == 0;
+            let ok = unsafe { ASIOGetChannelInfo(&mut info) } == 0;
             let name = if ok { decode_ansi(&info.name) } else { String::new() };
             if name.trim().is_empty() { format!("Ch {}", ch + 1) } else { name.trim().to_string() }
         })
@@ -273,10 +279,10 @@ fn open(id: Option<&str>, dir: Direction) -> Result<OpenedDevice> {
     let parsed: cpal::DeviceId = id
         .parse()
         .map_err(|e| anyhow!("{kind}デバイス ID が不正です: {id} ({e})"))?;
-    if is_asio_host(parsed.0) {
-        return open_asio(&parsed.1, kind);
+    if is_asio_host(parsed.host()) {
+        return open_asio(parsed.id(), kind);
     }
-    let host = cpal::host_from_id(parsed.0).with_context(|| format!("{} ホストを使えません", parsed.0))?;
+    let host = cpal::host_from_id(parsed.host()).with_context(|| format!("{} ホストを使えません", parsed.host()))?;
     let device = host
         .device_by_id(&parsed)
         .ok_or_else(|| anyhow!("{kind}デバイスが見つかりません: {id}"))?;
@@ -310,7 +316,7 @@ fn open_asio(driver: &str, kind: &str) -> Result<OpenedDevice> {
         let device = host
             .devices()
             .context("ASIO ドライバを列挙できません")?
-            .find(|d| d.id().is_ok_and(|i| i.1 == driver))
+            .find(|d| d.id().is_ok_and(|i| i.id() == driver))
             .ok_or_else(|| anyhow!("ASIO {kind}デバイス「{driver}」をロードできません(未接続か、他のアプリが使用中)"))?;
         *g = Some(AsioShared { driver: driver.to_string(), device: device.clone(), users: 1 });
         Ok(OpenedDevice { device, asio_driver: Some(driver.to_string()) })

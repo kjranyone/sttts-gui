@@ -245,8 +245,8 @@ impl Encoder {
             0,
         );
         let mut h = xp.clone().narrow(0, 0, N_FRAMES).matmul(self.conv1[0].clone());
-        for k in 1..3 {
-            h = h + xp.clone().narrow(0, k, N_FRAMES).matmul(self.conv1[k].clone());
+        for (k, w) in self.conv1.iter().enumerate().skip(1) {
+            h = h + xp.clone().narrow(0, k, N_FRAMES).matmul(w.clone());
         }
         let h = gelu(h + self.conv1_b.clone());
         // conv2: k=3, stride 2, pad 1。出力 t の入力位置は 2t + k(パディング込み)
@@ -255,8 +255,8 @@ impl Encoder {
             hp.clone().narrow(0, k, N_FRAMES).reshape([ENC_LEN, 2, D]).narrow(1, 0, 1).reshape([ENC_LEN, D])
         };
         let mut h = tap(0).matmul(self.conv2[0].clone());
-        for k in 1..3 {
-            h = h + tap(k).matmul(self.conv2[k].clone());
+        for (k, w) in self.conv2.iter().enumerate().skip(1) {
+            h = h + tap(k).matmul(w.clone());
         }
         let mut h = gelu(h + self.conv2_b.clone()) + self.pos.clone();
         for l in &self.layers {

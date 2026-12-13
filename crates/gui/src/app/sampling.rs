@@ -112,6 +112,7 @@ fn parse(field: &SamplingField, text: &str) -> Result<Option<Value>, String> {
             }
         },
         SamplingKind::Bool => Ok(None),
+        SamplingKind::Text => Ok(Some(Value::from(text))),
         SamplingKind::Choice(names) => {
             let lower = text.to_ascii_lowercase();
             if names.contains(&lower.as_str()) {
@@ -357,7 +358,10 @@ impl StttsApp {
                     })
                     .into_any_element()
             }
-            (_, Some(input)) if !is_null => div().w(px(96.)).child(Input::new(input).small()).into_any_element(),
+            // 文・パスの欄は数値の欄より広く取る
+            (kind, Some(input)) if !is_null => {
+                div().w(px(if kind == SamplingKind::Text { 220. } else { 96. })).child(Input::new(input).small()).into_any_element()
+            }
             _ => div().text_xs().text_color(c(theme::TEXT_MUTED)).child("—").into_any_element(),
         };
         v_flex()

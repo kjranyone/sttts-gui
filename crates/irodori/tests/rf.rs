@@ -126,6 +126,9 @@ fn rf_dit_forward_matches() {
                 speaker_mask: Some(mask(&r, &k("speaker_mask"), &dev)),
                 caption_state: r.contains(&k("caption_state")).then(|| t3(&r, &k("caption_state"), &dev)),
                 caption_mask: r.contains(&k("caption_mask")).then(|| mask(&r, &k("caption_mask"), &dev)),
+                style_state: None,
+                style_mask: None,
+                prefix: None,
             };
             let x_t = t3(&r, &k("x_t"), &dev);
             let t = r.tensor::<1>(&k("t"), &dev).unwrap();

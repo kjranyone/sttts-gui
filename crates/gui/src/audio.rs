@@ -137,7 +137,7 @@ where
 {
     let n = config.channels as usize;
     let stream = device.device.build_output_stream(
-        config,
+        *config,
         move |data: &mut [T], _| {
             for frame in data.chunks_exact_mut(n) {
                 frame.fill(T::EQUILIBRIUM);

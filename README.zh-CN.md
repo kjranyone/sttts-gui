@@ -136,7 +136,14 @@ output/2026-10-11_153012/
 
 将参考音频(wav / flac,约 10 秒)拖放到窗口,或在「声音」中点「＋」选择。导入的音频放在 `data/voices/`,并会立即被选中。拖放图片(png / jpg / webp)会将其设为当前所选声音的图标。点击「＋」旁边的齿轮打开「声音库」,可以试听声音、设置图标和删除声音(删除前会确认)。
 
-内置 8 个预设声音(`genki` `kuudere` `narrator` `ojisan` `oneesan` `seinen` `shounen` `tsundere`)。首次启动时写入 `data/voices/`,可以像自己导入的声音一样使用或删除;删除的预设不会自动恢复(可在声音库中找回),同名的自有声音也不会被覆盖。预设是用 Gemini TTS 生成的合成声音,不是真实人物的录音。
+内置 38 个预设声音,无需自己准备参考音频即可直接用角色的声音说话。其中 30 个是动漫风格的角色(女性 15、男性 15):用描述音色、年龄和语气的 caption 设计,并以 [Irodori-TTS v4.1 Anime](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime) 合成;只有 4 个低音(女王、管家、反派、老人)是用 Irodori-TTS v4.1 Small 制作的。其余 8 个是用 Gemini TTS 生成的合成声音。它们都不是真实人物的录音。
+
+| 分组 | 声音(代码中的名称即传给 `sttts-say --voice` 的名称) |
+|---|---|
+| 女性(20) | 元气少女 `genki`、冷酷娇 `kuudere`、傲娇 `tsundere`、大姐姐 `oneesan`、旁白 `narrator`、偶像 `idol`、妹妹 `imouto`、兽耳娘 `neko`、辣妹 `gyaru`、委员长 `meganekko`、大小姐 `ojousama`、病娇 `yandere`、不良少女 `sukeban`、女仆 `maid`、巫女 `miko`、女战士 `warrior`、女教师 `sensei`、魔女 `witch`、小恶魔姐姐 `koakuma`、女王 `queen` |
+| 男性(18) | 大叔 `ojisan`、青年 `seinen`、少年 `shounen`、小男孩 `shota`、小少爷 `bochama`、热血英雄 `hero`、宅男 `otaku`、大哥 `aniki`、不良少年 `yankee`、机器人 `android`、王子 `prince`、前辈 `senpai`、武士 `samurai`、眼镜智囊 `megane`、中二病 `chuuni`、老人 `elder`、反派 `villain`、管家 `butler` |
+
+首次启动时写入 `data/voices/`,可以像自己导入的声音一样使用或删除;删除的预设不会自动恢复(可在声音库中找回),同名的自有声音也不会被覆盖。声音选择框和声音库会按女性、男性分组显示内置声音(选择框支持搜索)。30 个 Irodori 预设还在 `data/voices/<名称>.json` 中保留了设计时使用的 caption 和 seed,可用 `tools/voice-presets/make_irodori_presets.ps1` 重新生成。
 
 > [!CAUTION]
 > 参考音频请只使用已获得本人同意的声音。Irodori-TTS 的各模型卡禁止用于冒充真实人物或制作深度伪造。
@@ -150,14 +157,17 @@ sttts-say speak --text "ねえ、聞いて!" --voice mio --style "興奮気味�
 sttts-say render ep1.jsonl          # 整份脚本(JSONL);只重新合成改动过的行
 sttts-say audition --text "はじめまして" --caption "明るい少女の声" --count 6
 sttts-say voice save mio --from <选中的录音>.wav   # 以该录音作为参考音频固定角色
-sttts-say model use v4.1-small      # 切换到高质量的 RF 模型(较慢;选择一次即会记录)
+sttts-say model use v5-small        # 切换到高质量的 RF 模型(较慢;选择一次即会记录)
 ```
 
 可选模型可用 `sttts-say model list` 查看:
 
 | 模型 | 下载量 | 用途 |
 |---|---|---|
-| `v4.1-small-mf`(默认) | 3.1 GB | MeanFlow,4 步。速度足以用于对话 |
+| `v5-small-mf`(默认) | 4.8 GB | [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) 的 MeanFlow 版,4 步。速度足以用于对话。表演不用表情符号,而是用文本中的标签(`[cheerful, animated]`、`<whisper>…</whisper>`)书写。不能根据描述设计声音(请使用参考音频) |
+| `v5-small` | 4.7 GB | v5 Small 的 RF 版(40 步 + CFG,12 亿参数)。表现力最强,也能根据描述设计声音。计算量约为 20 倍。每块最长 60 秒 |
+| `v5-small-int8` | 1.4 GB | `v5-small` 的 int8 权重版,适合显存较少的环境 |
+| `v4.1-small-mf` | 3.1 GB | 以前的默认模型。MeanFlow,4 步。表演用表情符号书写。下载量与显存比 v5 小 |
 | `v4.1-small` | 3.1 GB | RF,40 步 + CFG。汉字读音与声音还原更准确,计算量约为 20 倍 |
 | `v4.1-small-int8` | 0.9 GB | `v4.1-small` 的 int8 权重版。主要层显存约为四分之一,适合显存较少的环境 |
 | `v4.1-anime` | 3.1 GB | 由 [phasefield-audio](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime) 以动漫风格语音对 `v4.1-small` 微调的模型。描述与表情符号的效果可能与 `v4.1-small` 不同 |
@@ -173,7 +183,9 @@ CLI 无需实时,因此适合较慢但更准确的模型。所选模型记录在
 
 | 角色 | 模型 | 运行环境 | 备注 |
 |---|---|---|---|
-| TTS | [Irodori-TTS v4.1 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | GPU(burn / wgpu) | 默认。RTF ≈ 0.07〜0.13(Arc B580)。不进行 CPU 推理 |
+| TTS | [Irodori-TTS v5 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) | GPU(burn / wgpu) | 默认。4 步。文本中的标签、说话方式的描述、多个参考音频、每块最长 60 秒。不进行 CPU 推理 |
+| TTS | [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)(RF)及其 [int8 版](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-Quantized) | GPU(burn / wgpu) | 40 步 + CFG。也能根据描述设计声音。适合 `sttts-say` 等非实时用途 |
+| TTS | [Irodori-TTS v4.1 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | GPU(burn / wgpu) | 以前的默认模型。RTF ≈ 0.07〜0.13(Arc B580) |
 | TTS | [Irodori-TTS v4.1 Small](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small)(RF)及其 [int8 版](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-Quantized) | GPU(burn / wgpu) | 40 步 + CFG:更准确,计算量约为 20 倍。适合 `sttts-say` 等非实时用途 |
 | TTS | [Irodori-TTS v4 Large](https://huggingface.co/Aratako/Irodori-TTS-v4-Large)(RF)及其 [int8 版](https://huggingface.co/Aratako/Irodori-TTS-v4-Large-Quantized) | GPU(burn / wgpu) | 33 亿参数,T5Gemma 2 文本编码器([Gemma 使用条款](https://ai.google.dev/gemma/terms)) |
 | ASR | Nemotron 3.5 ASR streaming 0.6B | CPU(onnxruntime) | **输出标点**,精度接近 whisper large-v3。中间结果从上次的计算继续,开销小。不擅长只有元音的连续(如「あいうえお」) |
@@ -247,11 +259,11 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 
 ## 致谢
 
-- [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)(MIT)以及 [v4.1-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF)、[Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)(MIT),水印使用 [SilentCipher](https://huggingface.co/sony/silentcipher)。各模型卡在许可证之外还有道德使用限制
+- [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)(MIT)以及 [v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF)、[Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)(MIT),水印使用 [SilentCipher](https://huggingface.co/sony/silentcipher)。各模型卡在许可证之外还有道德使用限制
 - [kotoba-whisper-v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0)(Apache-2.0)
 - Nemotron 3.5 ASR streaming(代码 Apache-2.0 / 权重 OpenMDW-1.1)
 - [silero-vad](https://github.com/snakers4/silero-vad)(MIT,`crates/audio/assets/LICENSE`)
-- 预设声音(`crates/engine/assets/voices/`,与本仓库相同采用 MIT):用 Google Gemini TTS 生成(`tools/voice-presets/`)
+- 预设声音(`crates/engine/assets/voices/`,与本仓库相同采用 MIT):8 个用 Google Gemini TTS 生成,30 个动漫风格角色用 [Irodori-TTS v4.1 Anime](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime)(MIT,由 phasefield-audio 微调)和 Irodori-TTS v4.1 Small 生成(`tools/voice-presets/`)
 - [burn](https://burn.dev)(Apache-2.0 / MIT)、onnxruntime(MIT)、gpui-kit / Zed GPUI(Apache-2.0)
 
 ## 许可证

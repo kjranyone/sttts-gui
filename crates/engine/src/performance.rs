@@ -18,6 +18,24 @@ pub const EMOTION_STYLE: &[(&str, &str, &str)] = &[
     ("surprised", "😲", "驚いて"),
 ];
 
+/// 絵文字の指示に当たる Irodori v5 のタグ
+enum V5Tag {
+    /// 文頭の話し方のタグ `[...]`(語は Irodori-TTS の docs/tags.csv で頻度の高いもの)
+    Delivery(&'static str),
+    /// 文全体を囲む範囲タグ `<name>…</name>`
+    Scope(&'static str),
+}
+
+const V5_TAG: &[(&str, V5Tag)] = &[
+    ("😊", V5Tag::Delivery("cheerful")),
+    ("😭", V5Tag::Delivery("sorrowful")),
+    ("😠", V5Tag::Delivery("annoyed")),
+    ("😰", V5Tag::Delivery("nervous, tense")),
+    ("😲", V5Tag::Delivery("surprised")),
+    ("⏩", V5Tag::Scope("fast")),
+    ("🐢", V5Tag::Scope("slow")),
+];
+
 fn emotion_style(emotion: &str) -> Option<(&'static str, &'static str)> {
     EMOTION_STYLE.iter().find(|(name, _, _)| *name == emotion).map(|(_, emoji, style)| (*emoji, *style))
 }
@@ -64,14 +82,27 @@ impl Delivery {
         }
     }
 
-    pub fn annotated_text(&self, text: &str) -> String {
-        if self.emoji.is_empty() || text.trim_start().starts_with(&self.emoji) {
-            text.to_string()
-        } else {
-            format!("{}{}", self.emoji, text)
+    /// 表現の指示を書き込んだテキスト。v4 系は絵文字を先頭に置き、v5 は同じ意味のタグにする
+    /// (v5 は絵文字を表現の指示として学習していない)。
+    pub fn annotated_text(&self, text: &str, v5: bool) -> String {
+        if self.emoji.is_empty() {
+            return text.to_string();
+        }
+        if !v5 {
+            return if text.trim_start().starts_with(&self.emoji) { text.to_string() } else { format!("{}{}", self.emoji, text) };
+        }
+        // 利用者が自分でタグを書いた文には重ねない
+        if text.trim_start().starts_with(['[', '<']) {
+            return text.to_string();
+        }
+        match V5_TAG.iter().find(|(emoji, _)| *emoji == self.emoji) {
+            Some((_, V5Tag::Delivery(tag))) => format!("[{tag}]{text}"),
+            Some((_, V5Tag::Scope(name))) => format!("<{name}>{text}</{name}>"),
+            None => text.to_string(),
         }
     }
 
+    /// v4 系の caption(声質に話し方を重ねたもの)。記録用
     pub fn caption(&self, voice_caption: Option<&str>) -> Option<String> {
         compose_caption(voice_caption, self.style.as_deref())
     }
@@ -239,8 +270,17 @@ mod tests {
     #[test]
     fn delivery_preserves_text_and_voice_caption() {
         let d = Delivery { emoji: "😠".into(), style: Some("不満げに".into()), duration_scale: Some(0.9), ..Default::default() };
-        assert_eq!(d.annotated_text("やめてください"), "😠やめてください");
-        assert_eq!(d.annotated_text("😠やめてください"), "😠やめてください");
+        assert_eq!(d.annotated_text("やめてください", false), "😠やめてください");
+        assert_eq!(d.annotated_text("😠やめてください", false), "😠やめてください");
+        // v5 は絵文字ではなくタグで指示する。利用者が書いたタグには重ねない
+        assert_eq!(d.annotated_text("やめてください", true), "[annoyed]やめてください");
+        assert_eq!(d.annotated_text("[angry, loud]やめてください", true), "[angry, loud]やめてください");
+        let fast = Delivery { emoji: "⏩".into(), ..Default::default() };
+        assert_eq!(fast.annotated_text("急いで", true), "<fast>急いで</fast>");
+        // 許可している絵文字はすべて v5 のタグに対応する
+        for (_, emoji, _) in EMOTION_STYLE {
+            assert!(V5_TAG.iter().any(|(e, _)| e == emoji), "{emoji}");
+        }
         assert_eq!(d.caption(Some("落ち着いた声")).as_deref(), Some("落ち着いた声。話し方は不満げに。"));
         let info = |emoji: Option<&str>, scale: Option<f64>| sttts_protocol::DeliveryInfo {
             emoji: emoji.map(str::to_string),

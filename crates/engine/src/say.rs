@@ -437,7 +437,9 @@ impl Studio {
         for chunk in self.chunks(&spec.text) {
             let out = engine.synthesize(&TtsRequest {
                 text: &chunk,
-                caption: spec.caption.as_deref(),
+                // 声質と話し方は分けて渡す(v4 系はエンジンが `spec.caption` と同じ 1 つの caption に重ねる)
+                caption: spec.voice_caption.as_deref(),
+                style: line.style.as_deref(),
                 ref_wavs: &ref_wavs,
                 seed: Some(seed as u64),
                 sampling: &spec.sampling,

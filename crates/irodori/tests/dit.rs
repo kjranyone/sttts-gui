@@ -56,6 +56,9 @@ fn dit_conditions(c: &Ctx, case: &str, n: usize) -> Conditions {
         speaker_mask: Some(mask(c, &format!("{case}.dit.in.speaker_mask.{n}"))),
         caption_state: Some(t3(c, &format!("{case}.dit.in.caption_state.{n}"))),
         caption_mask: Some(mask(c, &format!("{case}.dit.in.caption_mask.{n}"))),
+        style_state: None,
+        style_mask: None,
+        prefix: None,
     }
 }
 
@@ -69,6 +72,9 @@ fn sampler_conditions(c: &Ctx, case: &str) -> Conditions {
         speaker_mask: Some(mask(c, &k(3))),
         caption_state: Some(t3(c, &k(4))),
         caption_mask: Some(mask(c, &k(5))),
+        style_state: None,
+        style_mask: None,
+        prefix: None,
     }
 }
 

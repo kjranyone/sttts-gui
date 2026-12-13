@@ -4,6 +4,9 @@
 //!       --text "こんにちは" [--caption "落ち着いた声で"] [--ref ref.wav] [--seed 1] \
 //!       [--model Aratako/Irodori-TTS-v4.1-Small [--weights int8-weight-only/model.safetensors]] [--steps 40] [--device gpu|cpu] [--precision fp32|fp16] [--repeat 3] [--out out.wav] [--no-watermark]
 //!
+//! v5(`--model Aratako/Irodori-TTS-v5-Small`)は `--caption` の代わりに `--voice-caption "低めの女性の声。"` と
+//! `--style-caption "ゆっくり話す。"`、タグ入りのテキスト、複数の `--ref`、続きの生成(`--original-text "前の文。" --continuation prev.wav`)。
+//!
 //! `--repeat` は同じ設定で繰り返し、2 回目以降(カーネルのコンパイル後)の速度を見るためのもの。
 
 use std::path::PathBuf;
@@ -29,8 +32,20 @@ fn main() -> Result<()> {
         match a.as_str() {
             "--text" => texts.push(val("--text")?),
             "--caption" => req.caption = Some(val("--caption")?),
+            "--voice-caption" => req.voice_caption = Some(val("--voice-caption")?),
+            "--style-caption" => req.style_caption = Some(val("--style-caption")?),
+            "--original-text" => req.original_text = Some(val("--original-text")?),
+            "--continuation" => req.continuation_wav = Some(PathBuf::from(val("--continuation")?)),
+            // 2 本目からは `ref_wavs`(v5 は全部をつなぐ。v4 系は複数の参照音声を受け付けない)
             "--ref" => {
-                req.ref_wav = Some(PathBuf::from(val("--ref")?));
+                let path = PathBuf::from(val("--ref")?);
+                match (req.ref_wav.take(), req.ref_wavs.is_empty()) {
+                    (None, true) => req.ref_wav = Some(path),
+                    (first, _) => {
+                        req.ref_wavs.extend(first);
+                        req.ref_wavs.push(path);
+                    }
+                }
                 req.no_ref = false;
             }
             "--seed" => req.seed = Some(val("--seed")?.parse()?),

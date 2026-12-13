@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
+### Added
+
+- Irodori-TTS v5 Small: three new models, `v5-small-mf` (MeanFlow, 4 steps, 4.8 GB; the new default, see Changed), `v5-small` (RF, 4.7 GB) and `v5-small-int8` (int8 weights, 1.4 GB). Choose one under Advanced settings or with `sttts-say model use v5-small`.
+  - Delivery is written as tags in the text instead of emoji: free-form `[cheerful, animated]`, `[pause]`, `[soft inhalation]`, and the range tags `<whisper>` `<emphasis>` `<soft>` `<fast>` `<slow>` `<stress>` `<forceful>` (closed with `</whisper>` etc.). The app's automatic delivery (tempo, emotion) is sent as the matching tag on these models.
+  - The style of an utterance (`style` in `sttts-say`, the delivery plan in the GUI) is passed as v5's Style caption, separately from the voice. A voice comes from reference audio or from a caption, not both, and `v5-small-mf` cannot design a voice from a caption. A caption (the GUI's "Speaking style" field, a voice file's `caption`) designs the voice only with `v5-small` / `v5-small-int8` and no reference audio; otherwise it is passed in the Style caption.
+  - With a v5 model, the "Acting" palette above the input box offers tags instead of emoji: the seven range tags (they wrap the selected text) and twelve common bracket tags.
+  - All reference audio files of a voice are used, concatenated in order (the v4 models use the first one). One chunk can be up to 60 seconds long.
+  - New `tts.sampling` keys: `cfg_scale_voice`, `cfg_scale_style`, `cfg_scale_tag`, `cfg_min_t_voice`, `cfg_min_t_style`, `cfg_min_t_tag`, `max_text_len`, `max_voice_len`, `max_style_len`, and `original_text` + `continuation_wav` to generate a line as the continuation of existing audio. `cfg_scale`, `cfg_scale_caption` and `cfg_guidance_mode: "joint"` are v4-only and are an error on v5.
+- `tts.sampling.max_seconds` can be left empty (`null`, the new default) to use the model's own limit: 30 seconds for v4, 60 for v5.
+- 30 anime-style character voices as bundled presets, 15 female and 15 male: `idol`, `imouto`, `neko`, `gyaru`, `meganekko`, `ojousama`, `yandere`, `sukeban`, `maid`, `miko`, `warrior`, `sensei`, `witch`, `koakuma`, `queen`, `shota`, `bochama`, `hero`, `otaku`, `aniki`, `yankee`, `android`, `prince`, `senpai`, `samurai`, `megane`, `chuuni`, `elder`, `villain`, `butler`. Each was designed from a caption (voice, age, manner) and synthesized with Irodori-TTS v4.1 Anime by phasefield-audio (26 voices) or Irodori-TTS v4.1 Small (the four deep voices); none is a recording of a real person. With the eight existing presets the app now bundles 38 voices, which makes `sttts-gui.exe` and `sttts-say.exe` about 12 MB larger.
+- The voice list is grouped into Female / Male / Your voices and has a search box. Bundled voices show a readable name (e.g. ツンデレ); the name `sttts-say` uses (`--voice tsundere`) appears under it in the voice library.
+- The Irodori presets keep the caption they were designed with and their seed in `data/voices/<name>.json`, so `sttts-say` can redo their reference audio. `tools/voice-presets/make_irodori_presets.ps1` rebuilds them from `irodori_presets.json`.
+
+### Changed
+
+- **BREAKING: the default TTS model is now `v5-small-mf`** (Irodori-TTS v5 Small MeanFlow) instead of `v4.1-small-mf`. It applies where no model has been chosen: a new GUI install, and `sttts-say` when `tts.model` is not set in `data/backend.json`. The GUI keeps a model you chose under Advanced settings.
+  - The first use downloads 4.8 GB.
+  - The v5 models keep their weights in 16 bits by default (`tts.precision` unset means `fp16` for v5, `fp32` for v4). v5 has a separate caption backbone and with `fp32` needs about 6.5 GB of GPU memory during synthesis; when that does not fit, synthesis becomes several to dozens of times slower. With `fp16` the speed is the same as `v4.1-small-mf`. Set `tts.precision` to `"fp32"` for the checkpoint's exact values.
+  - Emoji in the text no longer steer the delivery; use tags (see Added). Scripts written with emoji need `sttts-say model use v4.1-small-mf`, or rewriting with tags.
+  - `sttts-say render` re-synthesizes every line of an existing script once, because the model is part of each take's settings, and seeds do not carry over between models. Run `sttts-say model use v4.1-small-mf` to keep the previous behaviour.
+  - A voice made of caption + seed only (no reference audio) has no fixed speaker on this model. Designing a voice from a caption (`sttts-say audition --caption`) needs `sttts-say model use v5-small`.
+
 ## [0.1.8] - 2026-10-26
 
 ### Changed
@@ -126,7 +150,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reading aloud while you are still talking no longer stops for the rest of a long utterance when the recognizer revises text it has already read (e.g. Gemini adding spaces); it carries on from the same position.
 - Expression: "pausing as it goes" (間を取りながら) is no longer added to almost every utterance. Only gaps of 320 ms or more between speech count as pauses (ordinary breaks between phrases and the silence before/after the utterance no longer do), and only longer utterances (1.5 s or more of speech) get it.
 
-[Unreleased]: https://github.com/kjranyone/sttts-gui/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/kjranyone/sttts-gui/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kjranyone/sttts-gui/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/kjranyone/sttts-gui/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/kjranyone/sttts-gui/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/kjranyone/sttts-gui/compare/v0.1.5...v0.1.6

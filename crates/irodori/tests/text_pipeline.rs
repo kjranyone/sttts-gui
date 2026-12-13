@@ -91,7 +91,7 @@ fn text_and_caption_conditions_match_pytorch() {
 
         let (cids, cmask) =
             caption_inputs(&tok, Some(cap), 1, max_cap, cond.caption_add_bos()).unwrap();
-        let cap_state = cond.encode_caption(&cids, &cmask).unwrap();
+        let cap_state = cond.encode_caption(&cids, &cmask).unwrap().unwrap();
         let want = refs.f32_vec(&format!("{case}.encode_conditions.out4.0")).unwrap().1;
         assert_close(&format!("encode_conditions.out4 {case}"), &to_vec(cap_state), &want, 1e-4);
         assert_eq!(cmask, rows_bool(&refs, &format!("{case}.encode_conditions.out5.0")), "{case} out5");
