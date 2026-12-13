@@ -26,6 +26,17 @@ jobs:
       - uses: actions/checkout@v7
       - name: Rust toolchain
         run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      # ASIO SDK を先に置く。asio-sys のビルドスクリプトは自分で取得して Windows PowerShell の Expand-Archive で展開するが、
+      # pwsh から起動されると PowerShell 7 の Archive モジュールを読んで展開に失敗する(中身の無い asio_sdk が残る)
+      - name: ASIO SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile "$env:RUNNER_TEMP\asio_sdk.zip"
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\asio" | Out-Null
+          tar -xf "$env:RUNNER_TEMP\asio_sdk.zip" -C "$env:RUNNER_TEMP\asio"
+          $dir = Get-ChildItem "$env:RUNNER_TEMP\asio" -Directory | Select-Object -First 1
+          if (-not (Test-Path "$($dir.FullName)\common\asio.h")) { throw "ASIO SDK was not extracted" }
+          "CPAL_ASIO_DIR=$($dir.FullName)" >> $env:GITHUB_ENV
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy -p sttts-engine -p sttts-say -p sttts-gui -p sttts-i18n -p sttts-protocol -p sttts-hub --all-targets -- -D warnings
