@@ -1,4 +1,5 @@
 # 同梱の声プリセット(crates/engine/assets/voices/<name>.{flac,json})を Gemini TTS で作る。
+# アニメキャラクターの声は Irodori-TTS で作る(別の台本。make_irodori_presets.ps1)。
 #
 #   .\tools\voice-presets\make_presets.ps1                  # 無いものだけ作る
 #   .\tools\voice-presets\make_presets.ps1 -Only genki -Force # 作り直す

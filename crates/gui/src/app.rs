@@ -47,8 +47,7 @@ use crate::locale::Lang;
 use crate::{audio, backend, locale, secret, settings, sysmon};
 use log::open_log_file;
 pub(crate) use log::is_error_line;
-use voice_bank::{default_voice_label, scan_voice_bank, voice_durations};
-pub(crate) use voice_bank::voice_phrase;
+use voice_bank::{VoiceMenu, default_voice_label, scan_voice_bank, voice_durations};
 
 /// ASR プロバイダ選択(表示名, asr.engine 値)。ローカルとクラウドを選べる。
 pub(crate) fn asr_providers() -> [(&'static str, &'static str); 3] {
@@ -59,9 +58,11 @@ pub(crate) fn asr_providers() -> [(&'static str, &'static str); 3] {
     ]
 }
 
-/// 文字列を項目に持つ選択欄(声・認識・言語・デバイス)
+/// 文字列を項目に持つ選択欄(認識・言語・デバイス)
 pub(crate) type TextSelect = SelectState<Vec<String>>;
 type TextSelectEvent = SelectEvent<Vec<String>>;
+/// 声の選択欄(区分つき・検索できる。項目は [`VoiceMenu`])
+type VoiceMenuSelect = SelectState<VoiceMenu>;
 
 /// Gemini API キーの発行ページ(Google AI Studio)
 pub(crate) const GEMINI_KEY_URL: &str = "https://aistudio.google.com/apikey";
@@ -125,7 +126,7 @@ pub struct StttsApp {
     tts_loading_since: Option<Instant>,
     asr_loading_since: Option<Instant>,
     selected_voice_name: Option<String>,
-    voice_select: Entity<TextSelect>,
+    voice_select: Entity<VoiceMenuSelect>,
     /// 話し方の指示(Irodori の caption)
     caption_input: Entity<InputState>,
 
@@ -233,14 +234,9 @@ impl StttsApp {
             .voice
             .clone()
             .filter(|n| voices.iter().any(|(vn, _)| vn == n));
-        let mut voice_items = vec![default_voice_label().to_string()];
-        voice_items.extend(voices.iter().map(|(n, _)| n.clone()));
-        let voice_sel_ix = saved_voice
-            .as_ref()
-            .and_then(|n| voices.iter().position(|(vn, _)| vn == n))
-            .map(|p| IndexPath::new(p + 1))
-            .or(Some(IndexPath::new(0)));
-        let voice_select = cx.new(|cx| SelectState::new(voice_items, voice_sel_ix, window, cx));
+        let voice_menu = VoiceMenu::new(&voices);
+        let voice_sel_ix = voice_menu.index_of(saved_voice.as_deref().unwrap_or(default_voice_label()));
+        let voice_select = cx.new(|cx| SelectState::new(voice_menu, voice_sel_ix, window, cx).searchable(true));
 
         // --- ASR プロバイダ選択(ローカル/クラウド)
         let asr_items: Vec<String> = asr_providers().iter().map(|(l, _)| l.to_string()).collect();
@@ -436,7 +432,15 @@ impl StttsApp {
             window.subscribe(&self.input_dev.choice_select, cx, on_confirm(weak.clone(), |a, n, _, cx| a.apply_input_choice(n, cx))),
             window.subscribe(&self.output_dev.driver_select, cx, on_confirm(weak.clone(), |a, n, _, cx| a.apply_output_driver(n, cx))),
             window.subscribe(&self.output_dev.choice_select, cx, on_confirm(weak.clone(), |a, n, _, cx| a.apply_output_choice(n, cx))),
-            window.subscribe(&self.voice_select, cx, on_confirm(weak.clone(), |a, n, _, cx| a.apply_voice(n, cx))),
+            window.subscribe(&self.voice_select, cx, {
+                let weak = weak.clone();
+                move |_, event: &SelectEvent<VoiceMenu>, _, cx| {
+                    let SelectEvent::Confirm(value) = event;
+                    if let Some(name) = value {
+                        let _ = weak.update(cx, |app, cx| app.apply_voice(name.clone(), cx));
+                    }
+                }
+            }),
             window.subscribe(&self.asr_select, cx, on_confirm(weak.clone(), |a, n, _, cx| a.apply_asr_provider(n, cx))),
             window.subscribe(&self.language_select, cx, on_confirm(weak.clone(), |a, n, window, cx| {
                 if let Some(lang) = Lang::from_native_name(&n) {
@@ -1223,9 +1227,9 @@ impl StttsApp {
         Some((last, v.get(v.len() / 2).copied().unwrap_or(last)))
     }
 
-    /// 今選んでいる声の言い方(「既定の声」/「さくら の声」)
+    /// 今選んでいる声の言い方(「既定の声」/「ツンデレ の声」)
     fn voice_phrase(&self) -> String {
-        voice_phrase(self.selected_voice_name.as_deref())
+        self.voice_phrase_of(self.selected_voice_name.as_deref())
     }
 
     fn asr_provider_label(&self) -> &'static str {

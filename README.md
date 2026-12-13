@@ -136,7 +136,14 @@ Drop the folder into a video editor and the clips line up in the order they were
 
 Drag and drop reference audio (wav / flac, about 10 seconds) onto the window, or pick it with "+" under "Voice". Imported audio goes into `data/voices/` and is selected right away. Drop an image (png / jpg / webp) to make it the icon of the selected voice. The gear next to "+" opens the voice library, where you can preview voices, set their icons and delete them (deleting asks for confirmation).
 
-Eight preset voices come with the app (`genki`, `kuudere`, `narrator`, `ojisan`, `oneesan`, `seinen`, `shounen`, `tsundere`). They are written to `data/voices/` on first launch and can be used or deleted like your own; a deleted preset does not come back on its own (restore it from the voice library), and a voice of yours with the same name is never overwritten. The presets are synthetic voices made with Gemini TTS, not recordings of real people.
+Thirty-eight preset voices come with the app, so you can speak as a character without preparing a voice sample. Thirty of them are anime-style characters (15 female, 15 male): synthetic voices designed from a caption describing the voice, age and manner, synthesized with [Irodori-TTS v4.1 Anime](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime), except the four deep ones (Queen, Butler, Villain, Old man), which were made with Irodori-TTS v4.1 Small. The other eight are synthetic voices made with Gemini TTS. None is a recording of a real person.
+
+| Group | Voices (the name in code is what you pass to `sttts-say --voice`) |
+|---|---|
+| Female (20) | Genki girl `genki`, Kuudere `kuudere`, Tsundere `tsundere`, Older sister `oneesan`, Narrator `narrator`, Idol `idol`, Little sister `imouto`, Catgirl `neko`, Gyaru `gyaru`, Class president `meganekko`, Ojou-sama `ojousama`, Yandere `yandere`, Delinquent girl `sukeban`, Maid `maid`, Shrine maiden `miko`, Female warrior `warrior`, Teacher `sensei`, Witch `witch`, Teasing older girl `koakuma`, Queen `queen` |
+| Male (18) | Middle-aged man `ojisan`, Young man `seinen`, Boy `shounen`, Little boy `shota`, Young master `bochama`, Hot-blooded hero `hero`, Geek `otaku`, Big brother (aniki) `aniki`, Delinquent `yankee`, Android `android`, Prince `prince`, Senpai `senpai`, Samurai `samurai`, Intellectual `megane`, Chuunibyou `chuuni`, Old man `elder`, Villain `villain`, Butler `butler` |
+
+They are written to `data/voices/` on first launch and can be used or deleted like your own; a deleted preset does not come back on its own (restore it from the voice library), and a voice of yours with the same name is never overwritten. The voice list and the voice library group the bundled voices under Female and Male (the list can be searched). The 30 Irodori presets also keep the caption they were designed with and their seed in `data/voices/<name>.json`, and `tools/voice-presets/make_irodori_presets.ps1` rebuilds them.
 
 > [!CAUTION]
 > Only use reference audio from people who have given their consent. The Irodori-TTS model cards prohibit impersonating real people and creating deepfakes.
@@ -251,7 +258,7 @@ Privacy: see the [privacy policy](PRIVACY.md). In short, the programs send nothi
 - [kotoba-whisper-v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0) (Apache-2.0)
 - Nemotron 3.5 ASR streaming (code Apache-2.0 / weights OpenMDW-1.1)
 - [silero-vad](https://github.com/snakers4/silero-vad) (MIT, `crates/audio/assets/LICENSE`)
-- Preset voices (`crates/engine/assets/voices/`, MIT like the rest of this repository): generated with Google Gemini TTS (`tools/voice-presets/`)
+- Preset voices (`crates/engine/assets/voices/`, MIT like the rest of this repository): eight generated with Google Gemini TTS, thirty anime-style characters generated with [Irodori-TTS v4.1 Anime](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime) (MIT, fine-tuned by phasefield-audio) and Irodori-TTS v4.1 Small (`tools/voice-presets/`)
 - [burn](https://burn.dev) (Apache-2.0 / MIT), onnxruntime (MIT), gpui-kit / Zed GPUI (Apache-2.0)
 
 ## License

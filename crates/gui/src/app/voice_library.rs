@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use sttts_i18n::{tr, trf};
 
+use super::voice_bank::{group_voices, voice_label};
 use super::{StttsApp, kit};
 use crate::theme::{self, c, ca};
 
@@ -37,9 +38,22 @@ impl StttsApp {
     }
 
     pub(super) fn render_voice_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let missing = sttts_engine::presets::missing_presets(&self.root);
-        let rows: Vec<AnyElement> = self.voices.iter().map(|(name, path)| self.render_voice_row(name, path, cx)).collect();
-        let empty = rows.is_empty();
+        let missing: Vec<&str> = sttts_engine::presets::missing_presets(&self.root)
+            .iter()
+            .map(|n| sttts_engine::presets::find(n).map_or(*n, sttts_engine::presets::Preset::label))
+            .collect();
+        // 区分が 1 つだけ(同梱の声を全部消したとき)なら、見出しは「声」に戻す
+        let groups = group_voices(&self.voices);
+        let one = groups.len() <= 1;
+        let sections: Vec<AnyElement> = groups
+            .iter()
+            .map(|(group, voices)| {
+                let rows: Vec<AnyElement> = voices.iter().map(|(name, path)| self.render_voice_row(name, path, cx)).collect();
+                let title = if one { tr!("Voices", "声", "声音") } else { group.title() };
+                kit::section(title, v_flex().gap_2().children(rows)).into_any_element()
+            })
+            .collect();
+        let empty = groups.is_empty();
         self.side_sheet(
             "voice-library",
             tr!("Voice library", "声のライブラリ", "声音库"),
@@ -74,13 +88,13 @@ impl StttsApp {
                             "wav / flac(约 10 秒的说话声)。也可以拖放到窗口中添加。"
                         ))),
                 ))
-                .child(kit::section(
-                    tr!("Voices", "声", "声音"),
-                    v_flex()
-                        .gap_2()
-                        .children(rows)
-                        .when(empty, |col| col.child(kit::hint(tr!("No voices yet.", "まだ声がありません。", "还没有声音。")))),
-                ))
+                .children(sections)
+                .when(empty, |body| {
+                    body.child(kit::section(
+                        tr!("Voices", "声", "声音"),
+                        v_flex().child(kit::hint(tr!("No voices yet.", "まだ声がありません。", "还没有声音。"))),
+                    ))
+                })
                 .when(!missing.is_empty(), |body| {
                     let count = missing.len();
                     let names = missing.join(", ");
@@ -112,6 +126,7 @@ impl StttsApp {
         let confirming = self.voice_delete_confirm.as_deref() == Some(name);
         let previewing = self.previewing_voice.as_deref() == Some(name);
         let preset = sttts_engine::presets::is_preset_audio(name, path);
+        let label = voice_label(name, path);
         let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default().to_ascii_uppercase();
         let mut meta = Vec::new();
         if let Some(secs) = self.voice_secs.get(name) {
@@ -121,6 +136,9 @@ impl StttsApp {
         meta.push(ext);
         if preset {
             meta.push(tr!("bundled", "同梱", "内置").to_string());
+        }
+        if label != name {
+            meta.push(name.to_string());
         }
         let id = |what: &str| SharedString::from(format!("voice-{what}-{name}"));
         let owned = name.to_string();
@@ -137,7 +155,7 @@ impl StttsApp {
                 .bg(ca(theme::VOICE, 0x22))
                 .text_color(c(theme::VOICE))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(name.chars().next().map(String::from).unwrap_or_default())
+                .child(label.chars().next().map(String::from).unwrap_or_default())
                 .into_any_element(),
         };
 
@@ -155,7 +173,7 @@ impl StttsApp {
                 .child(
                     v_flex()
                         .min_w_0()
-                        .child(div().text_sm().text_color(c(theme::TEXT)).truncate().child(owned.clone()))
+                        .child(div().text_sm().text_color(c(theme::TEXT)).truncate().child(label.clone()))
                         .child(kit::hint(meta.join(" · "))),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -215,11 +233,11 @@ impl StttsApp {
             .when(selected && !confirming, |row| row.bg(ca(theme::VOICE, 0x14)))
             .when(confirming, |row| row.bg(ca(theme::ERROR, 0x14)))
             .child(h_flex().gap_2().items_center().child(pick).child(actions))
-            .when(confirming, |row| row.child(self.render_delete_confirm(&owned, preset, cx)))
+            .when(confirming, |row| row.child(self.render_delete_confirm(&owned, &label, preset, cx)))
             .into_any_element()
     }
 
-    fn render_delete_confirm(&self, name: &str, preset: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_delete_confirm(&self, name: &str, label: &str, preset: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let undo = if preset {
             tr!(
                 "You can bring it back with \"Restore\" under Bundled voices.",
@@ -229,14 +247,19 @@ impl StttsApp {
         } else {
             tr!("This cannot be undone.", "元に戻せません。", "此操作无法撤销。")
         };
-        let (yes, id_yes, id_no) = (name.to_string(), SharedString::from(format!("voice-delete-yes-{name}")), SharedString::from(format!("voice-delete-no-{name}")));
+        let (yes, shown, id_yes, id_no) = (
+            name.to_string(),
+            label.to_string(),
+            SharedString::from(format!("voice-delete-yes-{name}")),
+            SharedString::from(format!("voice-delete-no-{name}")),
+        );
         v_flex()
             .gap_2()
             .child(
                 div().text_sm().text_color(c(theme::TEXT)).child(trf!(
-                    "Delete \"{name}\"? Its reference audio, icon and sttts-say settings (.json) are removed. {undo}",
-                    "「{name}」を削除しますか？参照音声・アイコン・sttts-say の設定(.json)を消します。{undo}",
-                    "要删除「{name}」吗？将删除参考音频、图标和 sttts-say 设置(.json)。{undo}"
+                    "Delete \"{shown}\"? Its reference audio, icon and sttts-say settings (.json) are removed. {undo}",
+                    "「{shown}」を削除しますか？参照音声・アイコン・sttts-say の設定(.json)を消します。{undo}",
+                    "要删除「{shown}」吗？将删除参考音频、图标和 sttts-say 设置(.json)。{undo}"
                 )),
             )
             .child(

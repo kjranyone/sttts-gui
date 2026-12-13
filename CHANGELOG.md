@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 30 anime-style character voices as bundled presets, 15 female and 15 male: `idol`, `imouto`, `neko`, `gyaru`, `meganekko`, `ojousama`, `yandere`, `sukeban`, `maid`, `miko`, `warrior`, `sensei`, `witch`, `koakuma`, `queen`, `shota`, `bochama`, `hero`, `otaku`, `aniki`, `yankee`, `android`, `prince`, `senpai`, `samurai`, `megane`, `chuuni`, `elder`, `villain`, `butler`. Each was designed from a caption (voice, age, manner) and synthesized with Irodori-TTS v4.1 Anime by phasefield-audio (26 voices) or Irodori-TTS v4.1 Small (the four deep voices); none is a recording of a real person. With the eight existing presets the app now bundles 38 voices, which makes `sttts-gui.exe` and `sttts-say.exe` about 12 MB larger.
+- The voice list is grouped into Female / Male / Your voices and has a search box. Bundled voices show a readable name (e.g. ツンデレ); the name `sttts-say` uses (`--voice tsundere`) appears under it in the voice library.
+- The Irodori presets keep the caption they were designed with and their seed in `data/voices/<name>.json`, so `sttts-say` can redo their reference audio. `tools/voice-presets/make_irodori_presets.ps1` rebuilds them from `irodori_presets.json`.
+
 ## [0.1.8] - 2026-10-26
 
 ### Changed

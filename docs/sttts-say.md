@@ -20,7 +20,7 @@ seed が同じでも文が変わると声質が揺れる。そこで CLI は次�
 
 | 単位 | 実体 | 役割 |
 |---|---|---|
-| 声 | `data/voices/<名前>.{wav,flac}` と `<名前>.json`(`caption` / `seed` / `sampling` / `source`) | キャラクター。片方だけでもよい。wav は GUI の声バンクと共通。同梱のプリセットは参照音声だけで、caption を持たない |
+| 声 | `data/voices/<名前>.{wav,flac}` と `<名前>.json`(`caption` / `seed` / `sampling` / `source`) | キャラクター。片方だけでもよい。wav は GUI の声バンクと共通。同梱のプリセットのうち Gemini TTS で作った 8 つは参照音声だけで、Irodori-TTS で作ったアニメキャラクターの声は設計に使った `caption` と `seed` も持つ |
 | テイク | 出力 `X.wav` と `X.json`(行・解決済みの指定・実際の seed・区間) | 再現(`--like`)と声への昇格(`voice save`)の元 |
 | 台本 | JSONL(1 行 = 1 テイク) | 増分レンダリング。指定が前回と同じ行は合成しない |
 

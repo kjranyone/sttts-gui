@@ -136,7 +136,14 @@ output/2026-10-11_153012/
 
 将参考音频(wav / flac,约 10 秒)拖放到窗口,或在「声音」中点「＋」选择。导入的音频放在 `data/voices/`,并会立即被选中。拖放图片(png / jpg / webp)会将其设为当前所选声音的图标。点击「＋」旁边的齿轮打开「声音库」,可以试听声音、设置图标和删除声音(删除前会确认)。
 
-内置 8 个预设声音(`genki` `kuudere` `narrator` `ojisan` `oneesan` `seinen` `shounen` `tsundere`)。首次启动时写入 `data/voices/`,可以像自己导入的声音一样使用或删除;删除的预设不会自动恢复(可在声音库中找回),同名的自有声音也不会被覆盖。预设是用 Gemini TTS 生成的合成声音,不是真实人物的录音。
+内置 38 个预设声音,无需自己准备参考音频即可直接用角色的声音说话。其中 30 个是动漫风格的角色(女性 15、男性 15):用描述音色、年龄和语气的 caption 设计,并以 [Irodori-TTS v4.1 Anime](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime) 合成;只有 4 个低音(女王、管家、反派、老人)是用 Irodori-TTS v4.1 Small 制作的。其余 8 个是用 Gemini TTS 生成的合成声音。它们都不是真实人物的录音。
+
+| 分组 | 声音(代码中的名称即传给 `sttts-say --voice` 的名称) |
+|---|---|
+| 女性(20) | 元气少女 `genki`、冷酷娇 `kuudere`、傲娇 `tsundere`、大姐姐 `oneesan`、旁白 `narrator`、偶像 `idol`、妹妹 `imouto`、兽耳娘 `neko`、辣妹 `gyaru`、委员长 `meganekko`、大小姐 `ojousama`、病娇 `yandere`、不良少女 `sukeban`、女仆 `maid`、巫女 `miko`、女战士 `warrior`、女教师 `sensei`、魔女 `witch`、小恶魔姐姐 `koakuma`、女王 `queen` |
+| 男性(18) | 大叔 `ojisan`、青年 `seinen`、少年 `shounen`、小男孩 `shota`、小少爷 `bochama`、热血英雄 `hero`、宅男 `otaku`、大哥 `aniki`、不良少年 `yankee`、机器人 `android`、王子 `prince`、前辈 `senpai`、武士 `samurai`、眼镜智囊 `megane`、中二病 `chuuni`、老人 `elder`、反派 `villain`、管家 `butler` |
+
+首次启动时写入 `data/voices/`,可以像自己导入的声音一样使用或删除;删除的预设不会自动恢复(可在声音库中找回),同名的自有声音也不会被覆盖。声音选择框和声音库会按女性、男性分组显示内置声音(选择框支持搜索)。30 个 Irodori 预设还在 `data/voices/<名称>.json` 中保留了设计时使用的 caption 和 seed,可用 `tools/voice-presets/make_irodori_presets.ps1` 重新生成。
 
 > [!CAUTION]
 > 参考音频请只使用已获得本人同意的声音。Irodori-TTS 的各模型卡禁止用于冒充真实人物或制作深度伪造。
@@ -251,7 +258,7 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 - [kotoba-whisper-v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0)(Apache-2.0)
 - Nemotron 3.5 ASR streaming(代码 Apache-2.0 / 权重 OpenMDW-1.1)
 - [silero-vad](https://github.com/snakers4/silero-vad)(MIT,`crates/audio/assets/LICENSE`)
-- 预设声音(`crates/engine/assets/voices/`,与本仓库相同采用 MIT):用 Google Gemini TTS 生成(`tools/voice-presets/`)
+- 预设声音(`crates/engine/assets/voices/`,与本仓库相同采用 MIT):8 个用 Google Gemini TTS 生成,30 个动漫风格角色用 [Irodori-TTS v4.1 Anime](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime)(MIT,由 phasefield-audio 微调)和 Irodori-TTS v4.1 Small 生成(`tools/voice-presets/`)
 - [burn](https://burn.dev)(Apache-2.0 / MIT)、onnxruntime(MIT)、gpui-kit / Zed GPUI(Apache-2.0)
 
 ## 许可证

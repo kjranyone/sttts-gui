@@ -1,10 +1,15 @@
 //! 声バンク(data/voices): 参照音声の取り込み・選択・削除と、声のアイコン画像。
 //!
 //! ファイル操作は GUI に依存しない関数に分け、`StttsApp` 側は選択欄とエンジンへの反映だけを持つ。
+//! 同梱の声は表示名と区分(女性 / 男性)を `sttts_engine::presets` から借りる。設定ファイルには持たせない
+//! (参照音声が同梱のものと同じときだけ同梱の声として扱い、同じ名前で差し替えた声は利用者の声のまま)。
 
 use std::path::PathBuf;
 
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableListItem};
 use gpui_kit::*;
+use sttts_engine::presets::{self, Gender};
 use sttts_i18n::{tr, trf};
 
 use super::StttsApp;
@@ -12,14 +17,17 @@ use super::StttsApp;
 impl StttsApp {
     /// 声バンクの選択適用。参照音声が変わるとウォームアップもやり直される。
     pub(super) fn apply_voice(&mut self, name: String, cx: &mut Context<Self>) {
-        self.selected_voice_name = (name != default_voice_label()).then_some(name);
+        self.selected_voice_name = (name != default_voice_label()).then_some(name.clone());
         self.send_voice_config(cx);
         match &self.selected_voice_name {
-            Some(n) => self.push_log(trf!(
-                "Voice: {n} (synthesizing from the reference audio)",
-                "声を切替: {n}(参照音声で合成します)",
-                "已切换声音:{n}(使用参考音频合成)"
-            )),
+            Some(n) => {
+                let n = self.voice_label(n);
+                self.push_log(trf!(
+                    "Voice: {n} (synthesizing from the reference audio)",
+                    "声を切替: {n}(参照音声で合成します)",
+                    "已切换声音:{n}(使用参考音频合成)"
+                ));
+            }
             None => self.push_log(
                 tr!(
                     "Back to the default voice (synthesizing from the style prompt / automatic voice)",
@@ -142,7 +150,7 @@ impl StttsApp {
     pub(super) fn restore_preset_voices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match sttts_engine::presets::restore_presets(&self.root) {
             Ok(names) => {
-                let names = names.join(", ");
+                let names = names.iter().map(|n| presets::find(n).map_or_else(|| n.as_str(), |p| p.label())).collect::<Vec<_>>().join(", ");
                 self.push_log(trf!(
                     "Restored the bundled voices: {names}",
                     "同梱の声を戻しました: {names}",
@@ -251,15 +259,14 @@ impl StttsApp {
     pub(super) fn refresh_voices(&mut self, select: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.voices = scan_voice_bank(&self.root);
         self.voice_secs = voice_durations(&self.voices);
-        let mut items = vec![default_voice_label().to_string()];
-        items.extend(self.voices.iter().map(|(n, _)| n.clone()));
+        let menu = VoiceMenu::new(&self.voices);
         let selected = select
             .map(str::to_string)
             .or_else(|| self.selected_voice_name.clone())
             .filter(|n| self.voices.iter().any(|(vn, _)| vn == n))
             .unwrap_or_else(|| default_voice_label().to_string());
         self.voice_select.update(cx, |s, cx| {
-            s.set_items(items, window, cx);
+            s.set_items(menu, window, cx);
             s.set_selected_value(&selected, window, cx);
         });
     }
@@ -268,6 +275,18 @@ impl StttsApp {
     pub(super) fn voice_image(&self, name: &str) -> Option<PathBuf> {
         find_voice_image(&self.root.join("data").join("voices"), name)
     }
+
+    /// 声の表示名(同梱の声は表示名、それ以外は名前。未登録の名前はそのまま)。
+    pub(super) fn voice_label(&self, name: &str) -> String {
+        self.voices.iter().find(|(n, _)| n == name).map_or_else(|| name.to_string(), |(n, path)| voice_label(n, path))
+    }
+
+    /// 声 `name` の言い方(「既定の声」/「ツンデレ の声」)。カードの下段に続けて使う
+    pub(super) fn voice_phrase_of(&self, name: Option<&str>) -> String {
+        let Some(name) = name else { return default_voice_label().to_string() };
+        let n = self.voice_label(name);
+        trf!("Voice: {n}", "{n} の声", "{n} 的声音")
+    }
 }
 
 /// 声の選択欄で「声の見本を使わない」を表す項目
@@ -275,11 +294,180 @@ pub(crate) fn default_voice_label() -> &'static str {
     tr!("Default voice", "既定の声", "默认声音")
 }
 
-/// 声の表示名(None = 既定の声)。「〜で届けます」等に続けて使う
-pub(crate) fn voice_phrase(name: Option<&str>) -> String {
-    match name {
-        Some(n) => trf!("Voice: {n}", "{n} の声", "{n} 的声音"),
-        None => default_voice_label().to_string(),
+/// 声の表示名。同梱の声(参照音声が同梱のものと同じ)は表示名、それ以外は名前(ファイル名)。
+pub(crate) fn voice_label(name: &str, path: &std::path::Path) -> String {
+    presets::find(name).filter(|_| presets::is_preset_audio(name, path)).map_or_else(|| name.to_string(), |p| p.label().to_string())
+}
+
+/// 声の区分。同梱の声は女性・男性に分け、それ以外は利用者の声として並べる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceGroup {
+    Bundled(Gender),
+    Own,
+}
+
+impl VoiceGroup {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Bundled(gender) => gender.label(),
+            Self::Own => tr!("Your voices", "自分の声", "自己的声音"),
+        }
+    }
+}
+
+/// 声を選択欄・ライブラリの並びに分ける: 同梱の声(女性 → 男性、各々 `presets::all` の順)→ 自分の声(名前順)。
+/// 空の区分は返さない。
+pub(crate) fn group_voices(voices: &[(String, PathBuf)]) -> Vec<(VoiceGroup, Vec<(String, PathBuf)>)> {
+    let mut own: Vec<(String, PathBuf)> = voices.to_vec();
+    let mut groups = Vec::new();
+    for gender in [Gender::Female, Gender::Male] {
+        let mut bundled = Vec::new();
+        for preset in presets::all().iter().filter(|p| p.gender == gender) {
+            if let Some(i) = own.iter().position(|(n, _)| n == preset.name)
+                && presets::is_preset_audio(&own[i].0, &own[i].1)
+            {
+                bundled.push(own.remove(i));
+            }
+        }
+        if !bundled.is_empty() {
+            groups.push((VoiceGroup::Bundled(gender), bundled));
+        }
+    }
+    if !own.is_empty() {
+        groups.push((VoiceGroup::Own, own));
+    }
+    groups
+}
+
+/// 声の選択欄の項目。値は声の名前(既定の声なら `default_voice_label`)で、表示は [`voice_label`]。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VoiceItem {
+    name: String,
+    label: String,
+}
+
+impl SearchableListItem for VoiceItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone().into()
+    }
+
+    fn value(&self) -> &String {
+        &self.name
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        q.is_empty() || self.label.to_lowercase().contains(&q) || self.name.to_lowercase().contains(&q)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VoiceSection {
+    title: Option<&'static str>,
+    items: Vec<VoiceItem>,
+}
+
+/// 声の選択欄の一覧: 既定の声(見出しなし)→ [`group_voices`] の各区画。検索語は表示名と名前のどちらにも当たる。
+#[derive(Clone, Debug)]
+pub(crate) struct VoiceMenu {
+    sections: Vec<VoiceSection>,
+    /// 検索で残った区画(`sections` の番号)と、その中で残った行(`items` の番号)
+    matched: Vec<(usize, Vec<usize>)>,
+}
+
+impl VoiceMenu {
+    pub(crate) fn new(voices: &[(String, PathBuf)]) -> Self {
+        let default = default_voice_label().to_string();
+        let mut sections = vec![VoiceSection {
+            title: None,
+            items: vec![VoiceItem { name: default.clone(), label: default }],
+        }];
+        for (group, voices) in group_voices(voices) {
+            let items = voices.into_iter().map(|(name, path)| VoiceItem { label: voice_label(&name, &path), name }).collect();
+            sections.push(VoiceSection { title: Some(group.title()), items });
+        }
+        let matched = sections.iter().enumerate().map(|(i, s)| (i, (0..s.items.len()).collect())).collect();
+        Self { sections, matched }
+    }
+
+    /// 名前の位置(見つからなければ None)
+    pub(crate) fn index_of(&self, name: &str) -> Option<IndexPath> {
+        self.position(&name.to_string())
+    }
+
+    /// 見えている区画の数
+    fn section_count(&self) -> usize {
+        self.matched.len()
+    }
+
+    /// 区画 `section` に見えている行の数
+    fn row_count(&self, section: usize) -> usize {
+        self.rows(section).map_or(0, |(_, rows, _)| rows.len())
+    }
+
+    /// 検索語に当たる行だけを残す(当たる行の無い区画は隠れる)。空の検索語ですべて戻る
+    fn filter(&mut self, query: &str) {
+        self.matched = self
+            .sections
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let rows: Vec<usize> = s.items.iter().enumerate().filter(|(_, item)| item.matches(query)).map(|(row, _)| row).collect();
+                (!rows.is_empty()).then_some((i, rows))
+            })
+            .collect();
+    }
+
+    fn rows(&self, section: usize) -> Option<(Option<&'static str>, &[usize], &[VoiceItem])> {
+        let (i, rows) = self.matched.get(section)?;
+        let s = self.sections.get(*i)?;
+        Some((s.title, rows, &s.items))
+    }
+}
+
+impl SearchableListDelegate for VoiceMenu {
+    type Item = VoiceItem;
+
+    fn sections_count(&self, _: &App) -> usize {
+        self.section_count()
+    }
+
+    fn items_count(&self, section: usize) -> usize {
+        self.row_count(section)
+    }
+
+    #[allow(deprecated)]
+    fn section(&self, section: usize) -> Option<AnyElement> {
+        let title = self.rows(section)?.0?;
+        Some(title.into_any_element())
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        let (_, rows, items) = self.rows(ix.section)?;
+        items.get(*rows.get(ix.row)?)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SearchableListItem<Value = V>,
+        V: PartialEq,
+    {
+        for (section, (i, rows)) in self.matched.iter().enumerate() {
+            let items = &self.sections[*i].items;
+            for (row, ix) in rows.iter().enumerate() {
+                if items[*ix].value() == value {
+                    return Some(IndexPath::new(row).section(section));
+                }
+            }
+        }
+        None
+    }
+
+    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
+        self.filter(query);
+        Task::ready(())
     }
 }
 
@@ -442,5 +630,179 @@ mod tests {
         set_voice_image(&jpg, &bank, "v").unwrap();
         assert_eq!(find_voice_image(&bank, "v"), Some(bank.join("v.jpg")));
         assert!(!bank.join("v.png").exists());
+    }
+
+    mod grouping {
+        use super::super::{VoiceGroup, VoiceMenu, default_voice_label, group_voices, scan_voice_bank};
+        use super::{TempDir, touch};
+        use gpui_kit::component::IndexPath;
+        use gpui_kit::component::searchable_list::{SearchableListDelegate as _, SearchableListItem as _};
+        use sttts_engine::presets::{self, Gender};
+        use std::path::PathBuf;
+
+        fn bundled(gender: Gender) -> Vec<String> {
+            presets::all().iter().filter(|p| p.gender == gender).map(|p| p.name.to_string()).collect()
+        }
+
+        fn names(group: &(VoiceGroup, Vec<(String, PathBuf)>)) -> Vec<String> {
+            group.1.iter().map(|(n, _)| n.clone()).collect()
+        }
+
+        fn bank_with_own_voice(tag: &str) -> TempDir {
+            let tmp = TempDir::new(tag);
+            presets::install_presets(&tmp.0).unwrap();
+            touch(&tmp.0.join("data").join("voices").join("sakura.wav"));
+            tmp
+        }
+
+        #[test]
+        fn bundled_voices_are_grouped_by_gender_in_table_order() {
+            let tmp = bank_with_own_voice("voice-groups");
+            let groups = group_voices(&scan_voice_bank(&tmp.0));
+            assert_eq!(
+                groups.iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+                [VoiceGroup::Bundled(Gender::Female), VoiceGroup::Bundled(Gender::Male), VoiceGroup::Own]
+            );
+            assert_eq!(names(&groups[0]), bundled(Gender::Female));
+            assert_eq!(names(&groups[1]), bundled(Gender::Male));
+            assert_eq!(names(&groups[2]), ["sakura"]);
+        }
+
+        #[test]
+        fn replaced_preset_audio_counts_as_your_own_voice() {
+            let tmp = TempDir::new("voice-replaced");
+            presets::install_presets(&tmp.0).unwrap();
+            std::fs::write(tmp.0.join("data").join("voices").join("genki.flac"), b"fLaC replaced").unwrap();
+            let groups = group_voices(&scan_voice_bank(&tmp.0));
+            assert_eq!(names(&groups[0]), bundled(Gender::Female)[1..]);
+            assert_eq!(names(&groups[2]), ["genki"]);
+        }
+
+        #[test]
+        fn menu_starts_with_the_default_voice_and_searches_labels_and_names() {
+            let tmp = bank_with_own_voice("voice-menu");
+            let mut menu = VoiceMenu::new(&scan_voice_bank(&tmp.0));
+            let default = default_voice_label().to_string();
+            assert_eq!(menu.section_count(), 4);
+            assert_eq!(menu.item(IndexPath::new(0)).unwrap().value(), &default);
+            assert_eq!(menu.index_of(&default), Some(IndexPath::new(0)));
+            // 同梱の女性は 2 番目の区画に、PRESETS と同じ並びで入る
+            assert_eq!(menu.index_of(&bundled(Gender::Female)[1]), Some(IndexPath::new(1).section(1)));
+            assert_eq!(menu.index_of("sakura"), Some(IndexPath::new(0).section(3)));
+            assert_eq!(menu.index_of("nope"), None);
+
+            let genki = presets::find("genki").unwrap();
+            let label = genki.label().to_string();
+            for query in [label.as_str(), "genki", " GENKI "] {
+                menu.filter(query);
+                assert_eq!((menu.section_count(), menu.row_count(0)), (1, 1));
+                let found = menu.item(IndexPath::new(0)).unwrap();
+                assert_eq!(found.value(), "genki");
+                assert_eq!(&*found.title(), label);
+            }
+            menu.filter("zzz");
+            assert_eq!(menu.section_count(), 0);
+            assert_eq!(menu.index_of("genki"), None);
+            menu.filter("");
+            assert_eq!(menu.section_count(), 4);
+        }
+    }
+
+    // 声の選択欄をヘッドレスのウィンドウで開く試験(gpui-kit の test-support)
+    mod select_window {
+        use super::TempDir;
+        use super::super::{VoiceMenu, default_voice_label, scan_voice_bank};
+        use gpui_kit::component::IndexPath;
+        use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+        use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+        use gpui_kit::{
+            AnyWindowHandle, AppContext as _, Bounds, Context, Entity, Point, TestAppContext, Window, WindowBounds, WindowOptions,
+            base::Root, div, prelude::*, px, size,
+        };
+        use sttts_engine::presets::{self, Gender};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        struct VoiceForm {
+            select: Entity<SelectState<VoiceMenu>>,
+        }
+
+        impl Render for VoiceForm {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(Select::new(&self.select).id("voice").w(px(240.)))
+            }
+        }
+
+        async fn wait_closed(cx: &mut TestAppContext, window: AnyWindowHandle) {
+            cx.wait_for(window, Duration::from_secs(2), |window, _| window.find("voice").expanded() == Some(false))
+                .await;
+        }
+
+        /// 選択欄が示している表示名
+        fn shown(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<String> {
+            cx.update_window(window, |_, window, _| window.find("voice").value().map(str::to_owned)).unwrap()
+        }
+
+        #[gpui_kit::test]
+        async fn voice_select_lists_the_groups_and_confirms_voice_names(cx: &mut TestAppContext) {
+            let tmp = TempDir::new("voice-select");
+            presets::install_presets(&tmp.0).unwrap();
+            let voices = scan_voice_bank(&tmp.0);
+            let confirmed = Rc::new(RefCell::new(Vec::new()));
+            cx.update(gpui_kit::init);
+            let (window, form) = cx.update(|cx| {
+                let bounds = Bounds { origin: Point::default(), size: size(px(480.), px(600.)) };
+                let (window, form) = gpui_kit::open_window(
+                    WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+                    cx,
+                    |window, cx| {
+                        let select = cx.new(|cx| SelectState::new(VoiceMenu::new(&voices), Some(IndexPath::new(0)), window, cx).searchable(true));
+                        cx.new(|_| VoiceForm { select })
+                    },
+                )
+                .expect("open test window");
+                (AnyWindowHandle::from(window.downcast::<Root>().expect("Base Root")), form)
+            });
+            let select = cx.update_window(window, |_, _, cx| form.update(cx, |form, _| form.select.clone())).unwrap();
+            let _subscription = cx.update(|cx| {
+                let confirmed = confirmed.clone();
+                cx.subscribe(&select, move |_, event: &SelectEvent<VoiceMenu>, _| {
+                    let SelectEvent::Confirm(value) = event;
+                    if let Some(value) = value {
+                        confirmed.borrow_mut().push(value.clone());
+                    }
+                })
+            });
+            let female = |n: usize| presets::all().iter().filter(|p| p.gender == Gender::Female).nth(n).unwrap();
+
+            // 開く → 下へ 1 つ(同梱の女性の先頭)→ 決定。表示は表示名、届くのは名前
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find("voice").value(), Some(default_voice_label()));
+                assert_eq!(window.find("voice").expanded(), Some(false));
+                window.within("voice").click("input", cx);
+                assert_eq!(window.find("voice").expanded(), Some(true));
+                window.press("down", cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+            wait_closed(cx, window).await;
+            assert_eq!(*confirmed.borrow(), vec![female(0).name.to_string()]);
+            assert_eq!(shown(cx, window), Some(female(0).label().to_string()));
+
+            // 開く → 名前で検索(sttts-say の声の名前)→ 決定
+            confirmed.borrow_mut().clear();
+            cx.update_window(window, |_, window, cx| {
+                window.within("voice").click("input", cx);
+                window.input(female(3).name, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.press("enter", cx)).unwrap();
+            wait_closed(cx, window).await;
+            assert_eq!(*confirmed.borrow(), vec![female(3).name.to_string()]);
+            assert_eq!(shown(cx, window), Some(female(3).label().to_string()));
+        }
     }
 }

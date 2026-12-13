@@ -11,7 +11,7 @@ use gpui_kit::*;
 use sttts_i18n::{tr, trf};
 
 use super::help::HelpTopic;
-use super::{StttsApp, voice_phrase};
+use super::StttsApp;
 use crate::theme::{self, c, ca};
 use crate::turns::{Turn, TurnSource, TurnStatus};
 
@@ -309,7 +309,7 @@ impl StttsApp {
             let voice = match turn.status {
                 // 受付前は、これから使う声を見せる
                 TurnStatus::Queued => self.voice_phrase(),
-                _ => voice_phrase(turn.voice.as_deref()),
+                _ => self.voice_phrase_of(turn.voice.as_deref()),
             };
             let has_audio = turn.audio_file.is_some();
             h_flex()
