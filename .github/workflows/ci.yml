@@ -42,7 +42,9 @@ jobs:
           # bindgen は引数をシェルのように解釈して `\` を落とすので `/` 区切りで渡す
           $root = $dir.FullName -replace '\\', '/'
           "CXXFLAGS=-I$root" >> $env:GITHUB_ENV
-          "BINDGEN_EXTRA_CLANG_ARGS=-I$root" >> $env:GITHUB_ENV
+          # ランナーの LLVM(libclang)が MSVC の STL の求める版より古いと、bindgen が STL1000 で止まる。
+          # バインディングの生成に使うだけなので、STL の版の確認を外す
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$root -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> $env:GITHUB_ENV
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy -p sttts-engine -p sttts-say -p sttts-gui -p sttts-i18n -p sttts-protocol -p sttts-hub --all-targets -- -D warnings
