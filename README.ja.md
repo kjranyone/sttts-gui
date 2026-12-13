@@ -113,7 +113,7 @@ Irodori-TTS は文単位の非ストリーミング合成です。そこで **�
 | **認識** | クラウド(Gemini)とローカルの切替、Gemini の API キー入力 |
 | **⚙ 詳細設定** | 表示言語、入出力デバイス、音声合成モデルなど、環境ごとに一度決めればよい設定 |
 
-演技パレットや絵文字による表現指示は [Irodori への表現指示](docs/irodori-annotations.md)、話し方を再現する仕組みは [発話の表現を再構築する設計](docs/acting-reconstruction-design.md) にまとめています。
+演技パレットとタグ(v5)・絵文字(v4 系)による表現指示は [Irodori への表現指示](docs/irodori-annotations.md)、話し方を再現する仕組みは [発話の表現を再構築する設計](docs/acting-reconstruction-design.md) にまとめています。
 
 ### 話した音声を動画に使う
 
@@ -154,14 +154,17 @@ sttts-say speak --text "ねえ、聞いて!" --voice mio --style "興奮気味�
 sttts-say render ep1.jsonl          # 台本(JSONL)をまとめて。変えた行だけ撮り直す
 sttts-say audition --text "はじめまして" --caption "明るい少女の声" --count 6
 sttts-say voice save mio --from <選んだテイク>.wav   # テイクを参照音声にしてキャラクターを固定
-sttts-say model use v4.1-small      # 高品質な RF のモデルに切り替える(遅い。一度選べば記録される)
+sttts-say model use v5-small        # 高品質な RF のモデルに切り替える(遅い。一度選べば記録される)
 ```
 
 選べるモデルは `sttts-say model list` で見られます。
 
 | モデル | ダウンロード | 向き |
 |---|---|---|
-| `v4.1-small-mf`(既定) | 3.1 GB | MeanFlow、4 ステップ。会話に使える速さ |
+| `v5-small-mf`(既定) | 4.8 GB | [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) の MeanFlow 版、4 ステップ。会話に使える速さ。演技は絵文字ではなくテキストのタグ(`[cheerful, animated]`、`<whisper>…</whisper>`)で書く。caption から声を作ることはできない(参照音声を使う) |
+| `v5-small` | 4.7 GB | v5 Small の RF 版(40 ステップ + CFG、12 億パラメータ)。最も表現豊かで、caption から声も作れる。計算量は約 20 倍。1 チャンク最長 60 秒 |
+| `v5-small-int8` | 1.4 GB | `v5-small` の重みを int8 にしたもの。GPU メモリが少ない環境向け |
+| `v4.1-small-mf` | 3.1 GB | 以前の既定。MeanFlow、4 ステップ。演技は絵文字で書く。v5 よりダウンロードと GPU メモリが小さい |
 | `v4.1-small` | 3.1 GB | RF、40 ステップ + CFG。漢字の読みと声の再現がより正確。計算量は約 20 倍 |
 | `v4.1-small-int8` | 0.9 GB | `v4.1-small` の重みを int8 にしたもの。主な層の GPU メモリが約 1/4。GPU メモリが少ない環境向け |
 | `v4.1-anime` | 3.1 GB | `v4.1-small` を [phasefield-audio](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime) がアニメ調の音声で追加学習したもの。キャプションや絵文字の効き方は `v4.1-small` と異なることがある |
@@ -177,7 +180,9 @@ CLI はリアルタイムでなくてよいので、遅くても正確なモデ�
 
 | 役割 | モデル | 実行環境 | 備考 |
 |---|---|---|---|
-| TTS | [Irodori-TTS v4.1 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | GPU(burn / wgpu) | 既定。RTF ≈ 0.07〜0.13(Arc B580)。CPU 推論はしません |
+| TTS | [Irodori-TTS v5 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) | GPU(burn / wgpu) | 既定。4 ステップ。テキストのタグ、話し方の caption、複数の参照音声、1 チャンク最長 60 秒。CPU 推論はしません |
+| TTS | [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)(RF)と [int8 版](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-Quantized) | GPU(burn / wgpu) | 40 ステップ + CFG。caption から声も作れる。`sttts-say` などリアルタイムでない用途向け |
+| TTS | [Irodori-TTS v4.1 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | GPU(burn / wgpu) | 以前の既定。RTF ≈ 0.07〜0.13(Arc B580) |
 | TTS | [Irodori-TTS v4.1 Small](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small)(RF)と [int8 版](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-Quantized) | GPU(burn / wgpu) | 40 ステップ + CFG。より正確だが計算量は約 20 倍。`sttts-say` などリアルタイムでない用途向け |
 | TTS | [Irodori-TTS v4 Large](https://huggingface.co/Aratako/Irodori-TTS-v4-Large)(RF)と [int8 版](https://huggingface.co/Aratako/Irodori-TTS-v4-Large-Quantized) | GPU(burn / wgpu) | 33 億パラメータ、T5Gemma 2 のテキストエンコーダ([Gemma の利用規約](https://ai.google.dev/gemma/terms)) |
 | ASR | Nemotron 3.5 ASR streaming 0.6B | CPU(onnxruntime) | **句読点を出力**、whisper large-v3 級の精度。途中経過は前回の続きから計算するので軽い。母音だけの連続(「あいうえお」等)は苦手 |
@@ -255,7 +260,7 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 
 ## クレジット
 
-- [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)(MIT)と [v4.1-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF)・[Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)(MIT)、透かしの [SilentCipher](https://huggingface.co/sony/silentcipher)。各モデルカードには、ライセンスとは別に倫理的な利用制限があります
+- [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)(MIT)と [v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF)・[Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)(MIT)、透かしの [SilentCipher](https://huggingface.co/sony/silentcipher)。各モデルカードには、ライセンスとは別に倫理的な利用制限があります
 - [kotoba-whisper-v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0)(Apache-2.0)
 - Nemotron 3.5 ASR streaming(コード Apache-2.0 / 重み OpenMDW-1.1)
 - [silero-vad](https://github.com/snakers4/silero-vad)(MIT、`crates/audio/assets/LICENSE`)

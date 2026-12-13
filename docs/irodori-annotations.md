@@ -2,6 +2,8 @@
 
 Irodori-TTS v4.1 は読み上げる `text` 内の絵文字、`caption`、参照音声、`duration_scale` を別々に受け取る。絵文字の意味は[公式対応表](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small/blob/main/EMOJI_ANNOTATIONS.md)、条件の役割は[公式パラメータガイド](https://github.com/Aratako/Irodori-TTS/blob/main/docs/parameters.md)を参照する。絵文字の効果は確定的ではなく、声・前後の文・モデルの版で変わる。
 
+既定のモデル(`v5-small-mf`)を含む v5 は、絵文字ではなくテキストのタグで表現を指示する。違いは末尾の [v5 のモデル](#v5-のモデル)にまとめた。以下の節は v4 / v4.1 のモデルを選んだときの説明。
+
 ## このアプリの受け渡し
 
 1. Gemini Transcribe Live の確定文を原文として表示・保持する。表現用の絵文字は原文へ書き戻さない。
@@ -43,3 +45,34 @@ Irodori-TTS v4.1 は読み上げる `text` 内の絵文字、`caption`、参照�
 emotion2vec+ による感情分類は Python(funasr)専用のモデルだったため、Python バックエンドの廃止とともに外した。
 `pipeline.emotion_engine` は `none` のみ有効で、`emotion2vec` を指定すると「未対応」のエラーを一度だけ通知し、音響分析(速さと間)だけで動く。
 Rust 製の分類器を足す場合の入り口は `crates/engine/src/performance.rs` の `plan_delivery` の `emotion` 引数。
+
+## v5 のモデル
+
+[Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) は入力が変わった。`tts.model` が `v5-small-mf`(既定)/ `v5-small` / `v5-small-int8` のとき、このアプリは次のように渡す。
+
+| 指示 | v4 / v4.1 | v5 |
+| --- | --- | --- |
+| 文の中の演技 | 絵文字 | タグ。自由形式の `[cheerful, animated]`・`[pause]`・`[soft inhalation]` と、範囲タグ `<whisper>` `<emphasis>` `<soft>` `<fast>` `<slow>` `<stress>` `<forceful>`(`</whisper>` のように閉じる) |
+| 発話全体の話し方 | caption の後ろに「話し方は…。」と重ねる | 話し方の caption(Style caption)として声とは別に渡す。「。」で終わる文はそのまま、短い言い回しは「話し方は…。」の形にする |
+| 声 | 参照音声 + caption(声質) | 参照音声か caption(Voice caption)のどちらか一方。`v5-small-mf` は caption から声を作れない |
+| アプリの caption(GUI の「話し方」欄、声のファイルの `caption`) | そのまま caption | 参照音声が無く RF のモデルのときは Voice caption。それ以外(参照音声のある声、`v5-small-mf`)は、v4 系と同じ文(「<caption>。話し方は<style>。」)を Style caption にする |
+| 参照音声 | 先頭の 1 本 | 全部を指定の順につなぐ(合わせて `max_ref_seconds` まで) |
+| 1 回の長さ | 最長 30 秒 | 最長 60 秒 |
+
+- タグは英語で書く。文頭に話し方のタグを 1 つ(`[calm, measured narration]` のように 2〜3 語をカンマで並べる)、息や間のタグは文頭・文末・「、」「。」の後に置く。書き方と例は公式の [タグの例](https://github.com/Aratako/Irodori-TTS/blob/main/docs/tag_examples.md)、使われる語の一覧は [tags.csv](https://github.com/Aratako/Irodori-TTS/blob/main/docs/tags.csv)。
+- 範囲タグは 1 つの文の中で閉じる。チャンク分割(`pipeline.chunk_max_chars`)は文の切れ目で分けるので、複数の文をまたぐ範囲タグは後ろのチャンクに効かない。
+- 表現反映(自動)の絵文字は、同じ意味のタグに置き換えて文頭に付ける。利用者がタグで書き始めた文には重ねない。
+
+| 絵文字(v4) | タグ(v5) |
+| --- | --- |
+| 😊 | `[cheerful]` |
+| 😭 | `[sorrowful]` |
+| 😠 | `[annoyed]` |
+| 😰 | `[nervous, tense]` |
+| 😲 | `[surprised]` |
+| ⏩ | `<fast>…</fast>` |
+| 🐢 | `<slow>…</slow>` |
+
+- 入力欄の「演技」パレットは、v5 のモデルではタグになる: 範囲タグ 7 つ(選択範囲を囲む。選択が無ければカーソルをタグの間に置く)と、自由形式のタグ 12 個(公式の Gradio アプリが最初に出す候補と同じ `pause` / `soft inhalation` / `breathy sigh` / `sharp gasp` / `soft breathy giggle` / `calm` / `cheerful` / `gentle` / `serious` / `playful` / `flustered` / `breathy`)。v5 では絵文字は演技の指示にならない。
+- 続きの生成: `tts.sampling` の `original_text`(直前の音声で読まれた文)と `continuation_wav`(その音声のパス)を組で指定すると、テキストをその続きとして生成する(声と流れを引き継ぐ)。直前の音声と新しい音声を合わせて 60 秒まで。
+- CFG は条件ごとに `cfg_scale_text` / `cfg_scale_speaker` / `cfg_scale_voice` / `cfg_scale_style` / `cfg_scale_tag`。`cfg_scale`(一括)・`cfg_scale_caption`・`cfg_guidance_mode: "joint"` は v4 系だけの項目で、v5 ではエラーになる。

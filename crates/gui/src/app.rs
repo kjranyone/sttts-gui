@@ -869,10 +869,27 @@ impl StttsApp {
         cx.notify();
     }
 
-    fn insert_annotation(&mut self, emoji: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    /// 表現の指示(v4 系の絵文字、v5 の `[...]` のタグ)を入力欄へ入れる
+    fn insert_annotation(&mut self, annotation: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        let annotation = annotation.into();
         self.composer.update(cx, |s, cx| {
             // 選択が空ならカーソル位置へ挿入し、範囲があればそこを置き換える。
-            s.replace(emoji, window, cx);
+            s.replace(annotation, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// v5 の範囲タグで選択範囲を囲む。選択が無ければ `<name></name>` を入れて、カーソルをタグの間に置く
+    fn insert_scope_tag(&mut self, name: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |s, cx| {
+            let selected = s.selected_value();
+            let start = s.selected_range().start;
+            s.replace(format!("<{name}>{selected}</{name}>"), window, cx);
+            if selected.is_empty() {
+                let inside = start + name.len() + 2;
+                s.set_selected_range(inside..inside, cx);
+            }
             s.focus(window, cx);
         });
         cx.notify();

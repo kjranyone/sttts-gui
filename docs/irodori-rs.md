@@ -1,6 +1,6 @@
 # Irodori-TTS 純 Rust 実装(crates/irodori)
 
-PyTorch / Python に依存しない Irodori-TTS(v4.1 Small MF / RF、v4 Large、それぞれの int8 weight-only 版)の推論。**目標: 純 Rust で、PyTorch 実装と数値が一致し(高精度)、Intel Arc を含む GPU で速い(高速)。**
+PyTorch / Python に依存しない Irodori-TTS(v4.1 Small MF / RF、v4 Large、v5 Small RF / MF、それぞれの int8 weight-only 版)の推論。**目標: 純 Rust で、PyTorch 実装と数値が一致し(高精度)、Intel Arc を含む GPU で速い(高速)。**
 
 ## 方針
 
@@ -15,6 +15,7 @@ PyTorch / Python に依存しない Irodori-TTS(v4.1 Small MF / RF、v4 Large、
   RF のサンプラ(`sampler::sample_euler_rf_cfg_padded`)は原典 `sample_euler_rf_cfg` の全オプション(CFG の 3 方式、CFG をかける時刻範囲、truncation、score rescale、話者 K/V の強調、話者なし側の mask / noise、linear / sway)を持つ。
 - テキストのバックボーンは、v4.1 Small が ModernBERT-ja(`modernbert`)、v4 Large が T5Gemma 2 のテキストエンコーダ(`t5gemma`)。
   `text_encoder_config_json` の `model_type` で選ぶ。v4 Large は話者の潜在を 4 フレームずつまとめ(`speaker_patch_size`)、参照音声は最長 120 秒。
+- v5(`config_json` に `prefix_dim` がある)は同じ構造体を使い、違う所だけ `pipeline_v5` と各モジュールの v5 の枝に置く(下の「v5」)。
 - torchao で量子化したチェックポイント(`*-Quantized/int8-weight-only`)は、int8 の重み(`_weight_qdata`)と行ごとの scale を
   `weights` が読み、全結合(`nn::Linear`)が GPU に int8 のまま置く(K 方向に 4 つずつ u32 に詰めた `[N, K/4]`)。行列積のカーネル
   (`gemm::matmul_int8`)が共有メモリへ読むときに f32 へ戻し、結果に行ごとの scale を掛ける(`qdata * scale` と同じ値で、足す順だけが違う)
@@ -22,7 +23,7 @@ PyTorch / Python に依存しない Irodori-TTS(v4.1 Small MF / RF、v4 Large、
   (Q8S)で持ち、掛け算の直前に f32 へ戻す。
   量子化されるのは DiT・話者エンコーダ・テキストのバックボーンの注意と MLP。正規化・射影・長さ予測は bf16 の重みを f32 にして使う。
   int8-dynamic(活性も量子化)・float8・int4 は未対応(読み込み時にエラー)。
-- 重みの精度は `Precision` で選ぶ。既定(アプリの `tts.precision` の既定)は `Precision::F32` で、チェックポイントの値のまま(PyTorch と一致する)。
+- 重みの精度は `Precision` で選ぶ。`Precision::F32` はチェックポイントの値のまま(PyTorch と一致する)。アプリの `tts.precision` の既定は、v4 系が `F32`、v5 が `F16`(「速度」の節)。
   GPU で `Precision::F16` を選ぶと、量子化していない全結合(`nn::Linear`)の重みを 16 ビット(binary16、最近接偶数丸め)にして置く。
   読み込み時に CPU で丸め、行列積のカーネルが共有メモリへ読むときに f32 へ戻すので、計算は f32 のまま。CPU(flex)は常に f32。
   ずれの大きさは下の「GPU で分かったこと」の 9。
@@ -55,11 +56,33 @@ GPU(Arc B580 / wgpu、12GB)では int8 の重みを量子化テンソルのま�
 行列積と相対 2e-6 以内、v4 Large int8 の音声(16 ステップ)が替える前と 88 dB(16 ビットで最大 1 段の差)で一致した。
 v4 Large(fp32、13GB)は 12GB の GPU に載らないので GPU では未確認。
 
+v5 Small(`tests/v5.rs`、CPU)は、ケース VA〜VE(素のテキスト / タグ + 声と話し方の caption / 参照音声 + 話し方 + タグ /
+alternating・sway・話者 K/V 強調・rescale・truncation・参照音声 2 本 / 続きの生成)で、トークン ID、text・voice・style・話者の状態、長さ予測、
+最終潜在、最終音声(透かし入り)を比べた。条件の状態は相対 1e-6 〜 1e-5、
+長さ予測は一致、最終潜在は相対 2e-5 〜 7e-5、最終音声は相対 5e-5 〜 4e-4。VD だけは rescale・話者 K/V の強調・CFG の重ね掛けが丸め誤差を
+1 ステップで数倍に増幅し、通しでは潜在が 1% ほどずれるので、各ステップに参照の入力を与えて 1 ステップずつの一致(相対 1e-4 以内)を確かめている。
+v5 Small MF(MA / MB / MC / ME)は最終潜在が相対 1e-5 〜 1.7e-4、最終音声が相対 8e-5 〜 9e-5。v5 Small int8(IA / IC / IE。int8 の重みを fp32 に
+戻して動かした参照と比べる)は最終潜在が相対 3e-5 〜 6e-5、最終音声が相対 9e-5 〜 4e-4。GPU(Arc B580 / wgpu)でも同じテストが通る
+(最終潜在は相対 1e-6 〜 1.1e-4、int8 の IA だけ 2.6e-4。最終音声は相対 1.5e-5 〜 6e-4、IA は 1.4e-3)。参照音声 2 本の話者状態は、codec の誤差
+(相対 1e-5)が 8 層の話者エンコーダで重なって通しでは相対 1.1e-4 になるので、通しの許容を 1e-3 にし、段ごとの一致
+(codec 相対 7e-6、話者エンコーダ相対 2e-5)を `v5_two_references_match_pytorch_per_stage` で確かめている。
+
 乱数だけは PyTorch と同じ列にならない(`rand` の標準正規。seed を渡せば再現はする)。参照との比較では初期ノイズを注入している。
 
 ### 速度(Intel Arc B580 / Vulkan、ドライバ 32.0.101.8626、f32、同一プロセスで連続合成、透かしあり)
 
-v4.1 Small MF(既定、4 ステップ):
+既定の v5 Small MF(4 ステップ)は、GPU の専用メモリに収まっているかぎり v4.1 Small MF と同じ速さ。同じ日・同じ条件
+(`examples/tts`、参照音声の符号化を毎回含む、他のアプリが GPU を使用中)で比べた 9 秒の発話は、v4.1 Small MF が 1.6 秒、
+v5 Small MF が 1.4 秒(fp32、caption なし)/ 1.2 秒(fp16、話し方の caption あり)。下の表より遅いのは条件の違いで、
+下の表と同じ条件では測り直していない。
+
+v5 は caption 専用のバックボーン(fp32 で 1.2 GB)を持つぶん GPU メモリを多く使う。これと続きの生成のエンコーダ(0.2 GB)は
+初めて使うときに読み込む(`weights::Lazy`。caption の初回は約 0.9 秒待つ)。合成中の専用メモリの増分は、fp32 で
+caption なし 5.4 GB、fp16 で caption あり 5.1 GB(v4.1 Small MF の fp32 は 5.3 GB)。fp32 で caption を使うとさらに 1.2 GB 要り、
+専用メモリがあふれて共有メモリに回ると 5〜40 倍遅くなる(12 GB の B580 で他のアプリが 6 GB 使っているとき、9 秒の発話に 7 秒、
+`sttts-say` の 1 行に 44〜61 秒)。このため、アプリは v5 のモデルで `tts.precision` の既定を `fp16` にしている(v4 系は `fp32`)。
+
+v4.1 Small MF(以前の既定、4 ステップ):
 
 | 発話の長さ | 合成時間 | RTF |
 |---|---|---|
@@ -98,6 +121,7 @@ cd tools/reference && uv run python dump_irodori_ref.py
 cd tools/reference && uv run python dump_irodori_ref.py --rf     # RF(v4.1 Small)→ target/irodori-ref-rf
 cd tools/reference && uv run python dump_irodori_ref.py --int8   # v4.1 Small の int8 → target/irodori-ref-int8
 cd tools/reference && uv run python dump_irodori_ref.py --large  # v4 Large → target/irodori-ref-large(--large-int8 も)
+cd tools/reference/v5 && uv run python dump_irodori_v5_ref.py    # v5 Small → target/irodori-ref-v5(--mf、--int8 も。v5 は別の参照用環境)
 
 # テスト(CPU)/ GPU
 cargo test -p irodori --release
@@ -114,6 +138,30 @@ tts.warmup()?;                                                    // 任意: カ
 let out = tts.synthesize(&SamplingRequest { text: "…".into(), no_ref: true, ..Default::default() })?;
 // out.audio: Vec<f32>(モノ)、out.sample_rate: 48000
 ```
+
+## v5
+
+Irodori-TTS v5(原典はコミット `671c62b`。参照用環境は `tools/reference/v5/`)は v4 系と同じ DiT に条件が増えたもの。違いは次のとおり。
+
+- **条件が 5 つ**: テキスト(タグ入り)、話者(参照音声)、声の caption、話し方の caption、prefix(続きの生成の履歴)。DiT の注意は
+  それぞれの K/V(`wk_voice` / `wk_style` / `wk_latent` …)を持つ。参照音声と声の caption は同時に使えない。MF 版は声の caption を使えない
+  (蒸留で使っていない)。`SamplingRequest` の `voice_caption` / `style_caption` / `ref_wavs` / `original_text` + `continuation_wav`
+  (または `continuation_latent`)で渡す。v4 系の `caption` / `cfg_scale`(一括)/ `cfg_scale_caption` / joint はエラー。
+- **テキスト**: 正規化は `text::normalize_text_v5`。トークナイズは切り詰めずに上限を超えたらエラー(`Tokenizer::encode_strict`)。
+  範囲タグ(`<whisper>` など 7 組、ID 102400〜102413)は同梱の `tokenizer.json` に登録済みで、`config_json` の `text_special_tokens` と突き合わせる。
+  タグの CFG のために、タグを取り除いた文(`text::strip_annotation_tags`)も符号化する。
+- **caption**: `"Voice: "` / `"Style: "` を前置して caption 専用の ModernBERT(`pretrained_caption_backbone.backbone.*`)に通す。
+- **潜在のエンコーダ**: 話者と prefix は同じ `dit::LatentEncoder`。4 フレームのパッチの端数は零詰めで残す。参照音声は複数本を
+  時間方向につなぐ(最長 120 秒)。
+- **RoPE**: 生成する区間の位置は prefix の長さから始まり、prefix のキーは half-RoPE。
+- **長さ予測**: `duration::DurationPredictorV5`。トークンごとの単位(角括弧のタグは `bracket_codes` で無音か単位かを決める)に、
+  範囲タグの速さの係数を掛ける。続きの生成では新しい文だけを予測する。
+- **サンプラ**: `sampler::sample_euler_rf_guided_padded`。CFG は text / speaker / voice / style / tag の 5 本
+  (independent は有効な条件の組ごとに 1 バッチにまとめ、alternating は 1 ステップに 1 本)。倍率の既定は 3 / 5 / 3 / 5 / 5、
+  かける時刻は text と speaker が 0.5〜1.0、voice / style / tag は 0.7 から。
+- **長さ**: 1 回 60 秒まで(`config_json` の `sampling.max_clip_frames` = 1500)。`max_seconds` の既定は None(モデルの上限)。
+- **続きの生成**: 履歴の音声を符号化して prefix にし、新しい区間だけをサンプルする。復号は履歴の最後 25 フレームを左文脈に付けて行い、
+  その分を切り落とす。
 
 ## GPU で分かったこと(Arc B570、ドライバ 32.0.101.8860、burn 0.22 / wgpu)
 
@@ -204,6 +252,7 @@ cd tools/reference && uv run python dump_irodori_ref.py     # → target/irodori
 | `codec` | DACVAE のデコーダ(と参照音声用エンコーダ、ラウドネス正規化)。透かし枝は `forward_no_conv` のみ | `codec_decode`, `codec_encode` |
 | `watermark` | SilentCipher 44.1k(`sony/silentcipher` の ckpt)。`encode_batch` | `watermark.out0` |
 | `gemm` | GPU の自前 WGSL カーネル: 行列積(形状ごとのタイル選択と K 分割)、コーデックの畳み込み・転置畳み込み、DiT の q / k の正規化 + RoPE、adaLN の正規化 + 変調。CPU は burn のまま | 各段の参照(GPU で `IRODORI_DEVICE=gpu`) |
+| `pipeline_v5` | v5 の `synthesize`(入力の検査、厳密なトークナイズ、複数参照、続きの生成、5 本の CFG の組み立て) | `tests/v5.rs` の `final_audio` |
 | `pipeline` | `Tts::load(dir) → synthesize(SamplingRequest) → audio`。上を結ぶ。乱数は自前の RNG(seed 指定可、PyTorch とは別系列) | `final_audio`(注入ノイズで一致) |
 
 ## 規約

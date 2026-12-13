@@ -70,6 +70,36 @@ const ANNOTATION_CHOICES: &[(&str, &str, &str, &str)] = &[
 ];
 const _: () = assert!(ANNOTATION_CHOICES.len() == 45);
 
+/// Irodori-TTS v5 の入力パレット: 範囲タグ(`<name>…</name>`。原典 `gradio_app.py` の `SCOPED_TAGS`、意味は
+/// `docs/inference.md` の表)。クリックは選択範囲を囲み、選択が無ければカーソルをタグの間に置く。
+/// 並びは (名前, 英語, 日本語, 中国語)。
+const SCOPE_TAG_CHOICES: &[(&str, &str, &str, &str)] = &[
+    ("whisper", "Whispered (a sentence or a phrase)", "囁き(文や句を囲む)", "耳语(包住句子或短语)"),
+    ("soft", "Soft, gentle, quiet voice (a whole sentence)", "やわらかく静かな声(文全体を囲む)", "柔和、安静的声音(包住整句)"),
+    ("slow", "Spoken slowly, drawn out", "ゆっくり、引き伸ばして", "缓慢、拉长"),
+    ("fast", "Spoken quickly (a clause or sentence)", "早口(節や文を囲む)", "语速快(包住分句或句子)"),
+    ("forceful", "Forceful, loud, projected (a clause or sentence)", "力強く、大きな声で(節や文を囲む)", "有力、大声(包住分句或句子)"),
+    ("emphasis", "Emphasizes a word or short phrase", "語や短い句を強調する", "强调一个词或短语"),
+    ("stress", "Strong stress on one word", "1 語に強いアクセントを置く", "对一个词加重音"),
+];
+
+/// v5 の自由形式のタグ(`[...]`)のうち、最初に出す候補(原典 `gradio_app.py` の `TAG_STARTERS` と同じ 12 個・同じ順)。
+/// タグは英語で、ほかの語(`docs/tags.csv`)も自由に書ける。並びは (タグ, 英語, 日本語, 中国語)。
+const FREE_TAG_CHOICES: &[(&str, &str, &str, &str)] = &[
+    ("pause", "A pause", "間", "停顿"),
+    ("soft inhalation", "A soft breath in", "静かに息を吸う", "轻轻吸气"),
+    ("breathy sigh", "A breathy sigh", "息まじりの溜息", "带气息的叹气"),
+    ("sharp gasp", "A sharp gasp", "鋭く息をのむ", "猛地倒吸一口气"),
+    ("soft breathy giggle", "A soft breathy giggle", "息まじりのくすくす笑い", "带气息的轻笑"),
+    ("calm", "Calm delivery", "落ち着いて", "平静地"),
+    ("cheerful", "Cheerful delivery", "明るく", "开朗地"),
+    ("gentle", "Gentle delivery", "優しく", "温柔地"),
+    ("serious", "Serious delivery", "真剣に", "认真地"),
+    ("playful", "Playful delivery", "おどけて", "俏皮地"),
+    ("flustered", "Flustered delivery", "慌てて", "慌张地"),
+    ("breathy", "Breathy voice", "息まじりの声で", "带气息的声音"),
+];
+
 /// 再生中のチャンクに合わせた本文の色分け(カラオケ風): 再生済み → 藤、再生中 → 地に藤、
 /// これから → 控えめ。チャンク文が本文中に見つからなければ None(色分けしない)。
 fn playing_highlights(turn: &Turn, playing: u32) -> Option<Vec<(std::ops::Range<usize>, HighlightStyle)>> {
@@ -477,6 +507,41 @@ impl StttsApp {
             .into_any_element()
     }
 
+    /// 演技パレットのボタン。v4 系のモデルは絵文字、v5 はタグ(範囲タグ → 自由形式のタグの順)
+    fn acting_buttons(&self, cx: &mut Context<Self>) -> Vec<Button> {
+        if !sttts_engine::tts::model_is_v5(&self.selected_model_id) {
+            return ANNOTATION_CHOICES
+                .iter()
+                .enumerate()
+                .map(|(i, &(emoji, en, ja, zh))| {
+                    Button::new(SharedString::from(format!("annotation-{i}")))
+                        .xsmall()
+                        .ghost()
+                        .label(emoji)
+                        .tooltip(tr!(en, ja, zh))
+                        .on_click(cx.listener(move |this, _, window, cx| this.insert_annotation(emoji, window, cx)))
+                })
+                .collect();
+        }
+        let scopes = SCOPE_TAG_CHOICES.iter().map(|&(name, en, ja, zh)| {
+            Button::new(SharedString::from(format!("scope-tag-{name}")))
+                .xsmall()
+                .ghost()
+                .label(format!("<{name}>"))
+                .tooltip(tr!(en, ja, zh))
+                .on_click(cx.listener(move |this, _, window, cx| this.insert_scope_tag(name, window, cx)))
+        });
+        let free = FREE_TAG_CHOICES.iter().enumerate().map(|(i, &(tag, en, ja, zh))| {
+            Button::new(SharedString::from(format!("free-tag-{i}")))
+                .xsmall()
+                .ghost()
+                .label(format!("[{tag}]"))
+                .tooltip(tr!(en, ja, zh))
+                .on_click(cx.listener(move |this, _, window, cx| this.insert_annotation(format!("[{tag}]"), window, cx)))
+        });
+        scopes.chain(free).collect()
+    }
+
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .px_6()
@@ -501,19 +566,7 @@ impl StttsApp {
                             .child(tr!("Acting", "演技", "表演")),
                     )
                     .child(self.help_icon(HelpTopic::Acting, cx))
-                    .children(ANNOTATION_CHOICES.iter().enumerate().map(
-                        |(i, &(emoji, en, ja, zh))| {
-                            let description = tr!(en, ja, zh);
-                            Button::new(SharedString::from(format!("annotation-{i}")))
-                                .xsmall()
-                                .ghost()
-                                .label(emoji)
-                                .tooltip(description)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.insert_annotation(emoji, window, cx)
-                                }))
-                        },
-                    )),
+                    .children(self.acting_buttons(cx)),
             )
             .child(
                 h_flex()

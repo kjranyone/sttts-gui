@@ -157,14 +157,17 @@ sttts-say speak --text "ねえ、聞いて!" --voice mio --style "興奮気味�
 sttts-say render ep1.jsonl          # 整份脚本(JSONL);只重新合成改动过的行
 sttts-say audition --text "はじめまして" --caption "明るい少女の声" --count 6
 sttts-say voice save mio --from <选中的录音>.wav   # 以该录音作为参考音频固定角色
-sttts-say model use v4.1-small      # 切换到高质量的 RF 模型(较慢;选择一次即会记录)
+sttts-say model use v5-small        # 切换到高质量的 RF 模型(较慢;选择一次即会记录)
 ```
 
 可选模型可用 `sttts-say model list` 查看:
 
 | 模型 | 下载量 | 用途 |
 |---|---|---|
-| `v4.1-small-mf`(默认) | 3.1 GB | MeanFlow,4 步。速度足以用于对话 |
+| `v5-small-mf`(默认) | 4.8 GB | [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) 的 MeanFlow 版,4 步。速度足以用于对话。表演不用表情符号,而是用文本中的标签(`[cheerful, animated]`、`<whisper>…</whisper>`)书写。不能根据描述设计声音(请使用参考音频) |
+| `v5-small` | 4.7 GB | v5 Small 的 RF 版(40 步 + CFG,12 亿参数)。表现力最强,也能根据描述设计声音。计算量约为 20 倍。每块最长 60 秒 |
+| `v5-small-int8` | 1.4 GB | `v5-small` 的 int8 权重版,适合显存较少的环境 |
+| `v4.1-small-mf` | 3.1 GB | 以前的默认模型。MeanFlow,4 步。表演用表情符号书写。下载量与显存比 v5 小 |
 | `v4.1-small` | 3.1 GB | RF,40 步 + CFG。汉字读音与声音还原更准确,计算量约为 20 倍 |
 | `v4.1-small-int8` | 0.9 GB | `v4.1-small` 的 int8 权重版。主要层显存约为四分之一,适合显存较少的环境 |
 | `v4.1-anime` | 3.1 GB | 由 [phasefield-audio](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime) 以动漫风格语音对 `v4.1-small` 微调的模型。描述与表情符号的效果可能与 `v4.1-small` 不同 |
@@ -180,7 +183,9 @@ CLI 无需实时,因此适合较慢但更准确的模型。所选模型记录在
 
 | 角色 | 模型 | 运行环境 | 备注 |
 |---|---|---|---|
-| TTS | [Irodori-TTS v4.1 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | GPU(burn / wgpu) | 默认。RTF ≈ 0.07〜0.13(Arc B580)。不进行 CPU 推理 |
+| TTS | [Irodori-TTS v5 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) | GPU(burn / wgpu) | 默认。4 步。文本中的标签、说话方式的描述、多个参考音频、每块最长 60 秒。不进行 CPU 推理 |
+| TTS | [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)(RF)及其 [int8 版](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-Quantized) | GPU(burn / wgpu) | 40 步 + CFG。也能根据描述设计声音。适合 `sttts-say` 等非实时用途 |
+| TTS | [Irodori-TTS v4.1 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | GPU(burn / wgpu) | 以前的默认模型。RTF ≈ 0.07〜0.13(Arc B580) |
 | TTS | [Irodori-TTS v4.1 Small](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small)(RF)及其 [int8 版](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-Quantized) | GPU(burn / wgpu) | 40 步 + CFG:更准确,计算量约为 20 倍。适合 `sttts-say` 等非实时用途 |
 | TTS | [Irodori-TTS v4 Large](https://huggingface.co/Aratako/Irodori-TTS-v4-Large)(RF)及其 [int8 版](https://huggingface.co/Aratako/Irodori-TTS-v4-Large-Quantized) | GPU(burn / wgpu) | 33 亿参数,T5Gemma 2 文本编码器([Gemma 使用条款](https://ai.google.dev/gemma/terms)) |
 | ASR | Nemotron 3.5 ASR streaming 0.6B | CPU(onnxruntime) | **输出标点**,精度接近 whisper large-v3。中间结果从上次的计算继续,开销小。不擅长只有元音的连续(如「あいうえお」) |
@@ -254,7 +259,7 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 
 ## 致谢
 
-- [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)(MIT)以及 [v4.1-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF)、[Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)(MIT),水印使用 [SilentCipher](https://huggingface.co/sony/silentcipher)。各模型卡在许可证之外还有道德使用限制
+- [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)(MIT)以及 [v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF)、[Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)(MIT),水印使用 [SilentCipher](https://huggingface.co/sony/silentcipher)。各模型卡在许可证之外还有道德使用限制
 - [kotoba-whisper-v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0)(Apache-2.0)
 - Nemotron 3.5 ASR streaming(代码 Apache-2.0 / 权重 OpenMDW-1.1)
 - [silero-vad](https://github.com/snakers4/silero-vad)(MIT,`crates/audio/assets/LICENSE`)

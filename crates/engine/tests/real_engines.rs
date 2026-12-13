@@ -30,7 +30,7 @@ fn irodori_wrapper_synthesizes_on_gpu_with_ref_cache_and_sampling() {
     let none = Map::new();
     let req = |text: &'static str, refs: &'static [String], sampling: &Map<String, serde_json::Value>| {
         let t0 = std::time::Instant::now();
-        let out = tts.synthesize(&TtsRequest { text, caption: None, ref_wavs: refs, seed: Some(1), sampling }).expect("synthesize");
+        let out = tts.synthesize(&TtsRequest { text, caption: None, style: None, ref_wavs: refs, seed: Some(1), sampling }).expect("synthesize");
         eprintln!("{text}: {} ms ({} ms audio) stages={:?}", t0.elapsed().as_millis(), out.duration_ms, out.stages);
         out
     };
@@ -51,7 +51,7 @@ fn irodori_wrapper_synthesizes_on_gpu_with_ref_cache_and_sampling() {
 
     // 知らない項目は黙って捨てずエラー
     let bad = json!({"cfg_scale_text": 2.0}).as_object().cloned().unwrap();
-    let err = tts.synthesize(&TtsRequest { text: "あ", caption: None, ref_wavs: &[], seed: Some(1), sampling: &bad }).unwrap_err();
+    let err = tts.synthesize(&TtsRequest { text: "あ", caption: None, style: None, ref_wavs: &[], seed: Some(1), sampling: &bad }).unwrap_err();
     assert!(err.to_string().contains("cfg_scale_text"), "{err:#}");
 
     // 参照音声: 2 回目は符号化キャッシュに乗る

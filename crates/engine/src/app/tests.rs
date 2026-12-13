@@ -245,7 +245,7 @@ fn device_lost_marks_tts_error_and_rejects_further_speaks() {
     {
         let mut st = lock(&h.app.state);
         st.tts_phase = READY.into();
-        st.tts_loaded_model = Some("v4.1-small-mf".into());
+        st.tts_loaded_model = Some(crate::tts::DEFAULT_TTS_MODEL.into());
     }
     h.speak("テストです。");
     for job in h.drain_jobs() {
@@ -270,7 +270,7 @@ fn ordinary_synthesis_failure_stays_recoverable() {
     {
         let mut st = lock(&h.app.state);
         st.tts_phase = READY.into();
-        st.tts_loaded_model = Some("v4.1-small-mf".into());
+        st.tts_loaded_model = Some(crate::tts::DEFAULT_TTS_MODEL.into());
     }
     h.speak("テストです。");
     for job in h.drain_jobs() {
@@ -757,8 +757,28 @@ fn auto_speak_sends_separate_delivery_to_irodori() {
     assert_eq!(fin["delivery"]["style"], "間を取りながら");
     assert_eq!(acc["delivery"]["style"], "間を取りながら");
     assert_eq!(job.text, "こんにちは。");
-    assert_eq!(job.caption.as_deref(), Some("落ち着いた声。話し方は間を取りながら。"));
+    // 声質と話し方は分けて TTS へ渡す(v4 系は 1 つの caption に重ね、v5 は別々の入力にする)
+    assert_eq!(job.caption.as_deref(), Some("落ち着いた声"));
+    assert_eq!(job.style.as_deref(), Some("間を取りながら"));
     assert_eq!(job.ref_wavs, ["target.wav"]);
+}
+
+/// v5 のモデルでは、表現の指示を絵文字ではなくタグで書く
+#[test]
+fn v5_model_gets_tags_instead_of_emoji() {
+    use sttts_protocol::DeliveryInfo;
+    let speak = |h: &Harness| {
+        let delivery = DeliveryInfo { emoji: Some("😊".into()), style: Some("明るく".into()), duration_scale: None, emotion: None, source: "manual".into() };
+        h.app.dispatch(GuiMessage::Speak { text: "おはよう。".into(), caption: None, ref_wavs: None, seed: None, tag: None, delivery: Some(delivery) });
+        h.drain_jobs().remove(0)
+    };
+    let h = Harness::new(true);
+    h.set("tts", "model", json!("v4.1-small"));
+    assert_eq!(speak(&h).text, "😊おはよう。");
+    h.set("tts", "model", json!("v5-small"));
+    let job = speak(&h);
+    assert_eq!(job.text, "[cheerful]おはよう。");
+    assert_eq!(job.style.as_deref(), Some("明るく"));
 }
 
 fn configure_voice(h: &Harness, voice: sttts_protocol::VoiceConfig) {
@@ -1056,7 +1076,7 @@ fn configure_replaces_tts_sampling_as_a_whole() {
     assert_eq!(get(&h.app.cfg(), "tts", "sampling"), &json!({"duration_scale": 1.2, "trim_tail": false}));
     send(json!({"trim_tail": false}));
     assert_eq!(get(&h.app.cfg(), "tts", "sampling"), &json!({"trim_tail": false}));
-    assert_eq!(get(&h.app.cfg(), "tts", "model"), &json!("v4.1-small-mf")); // 他キーは保持
+    assert_eq!(get(&h.app.cfg(), "tts", "model"), &json!(crate::tts::DEFAULT_TTS_MODEL)); // 他キーは保持
 }
 
 #[test]
@@ -1066,7 +1086,7 @@ fn ping_pong_and_hello() {
     h.app.dispatch(GuiMessage::Ping { nonce: 42 });
     let hello = h.rec.of_type("hello").remove(0);
     assert_eq!((hello["protocol"].as_u64(), hello["mock"].as_bool()), (Some(1), Some(true)));
-    assert_eq!(hello["models"][0]["id"], "v4.1-small-mf");
+    assert_eq!(hello["models"][0]["id"], crate::tts::DEFAULT_TTS_MODEL);
     assert_eq!(h.rec.of_type("pong")[0]["nonce"], 42);
     assert_eq!(h.rec.of_type("state").len(), 1);
     assert_eq!(h.rec.of_type("devices").len(), 1);
@@ -1116,7 +1136,7 @@ fn device_fatal_state_is_not_reloaded() {
     {
         let mut st = lock(&h.app.state);
         st.tts_phase = READY.into();
-        st.tts_loaded_model = Some("v4.1-small-mf".into());
+        st.tts_loaded_model = Some(crate::tts::DEFAULT_TTS_MODEL.into());
     }
     h.speak("一つ目。二つ目です。三つ目です。");
     for job in h.drain_jobs() {

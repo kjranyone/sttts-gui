@@ -273,7 +273,8 @@ fn precision_is_part_of_the_take_and_old_takes_count_as_fp32() {
     let root = tempfile::tempdir().unwrap();
     let script = root.path().join("ep.jsonl");
     std::fs::write(&script, "{\"id\":\"a\",\"text\":\"おはよう。\",\"seed\":3}\n").unwrap();
-    let (s, _) = studio(root.path(), cfg());
+    let fp32 = merge_config(&cfg(), &json!({"tts": {"precision": "fp32"}}));
+    let (s, _) = studio(root.path(), fp32);
     assert_eq!(s.render(&script, None).unwrap()["lines"][0]["status"], "rendered");
 
     // 精度を選べる前のテイク(記録に precision が無い)は fp32 のテイクとして保たれる

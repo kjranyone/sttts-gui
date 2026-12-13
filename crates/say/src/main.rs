@@ -46,8 +46,8 @@ USAGE
   --like     reuse a take's settings and seed (TAKE = its .wav or .json); other options override
   --seed random  draw a new seed (e.g. with --like for a retake)
   model use  records the model in data/backend.json (tts.model); later runs use it and
-             re-render changed lines. v4.1-small (RF) is slower but more accurate than
-             the default v4.1-small-mf (MeanFlow). Weights download on first use.
+             re-render changed lines. v5-small (RF) is slower but more expressive than
+             the default v5-small-mf (MeanFlow). Weights download on first use.
 
 Results are JSON on stdout; progress and errors go to stderr. Paths in results are absolute.
 Each take result has synth_ms: synthesis time in this call (0 when left unchanged).

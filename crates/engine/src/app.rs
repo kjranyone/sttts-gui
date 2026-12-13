@@ -29,6 +29,7 @@ use crate::performance::{AcousticObservation, Delivery, observe, plan_delivery};
 use crate::recording::Recorder;
 use crate::session::{AsrSource, AudioSource, LiveSession, OnBlock, SessionConfig, SessionHost, Timing, Vad};
 use crate::sink::Sink;
+use crate::performance::compose_caption;
 use crate::tts::{MockTts, TtsEngine, TtsOutput, TtsRequest, check_sampling_overrides};
 use crate::util::{join_timeout, lock, ms, now};
 
@@ -189,7 +190,10 @@ struct TtsJob {
     request: u64,
     chunk: u32,
     text: String,
+    /// 声質の指示
     caption: Option<String>,
+    /// この発話の話し方(表現計画・演技パレット)
+    style: Option<String>,
     ref_wavs: Vec<String>,
     seed: Option<u64>,
     /// 投機ジョブの `SpecState::entries` の id
@@ -597,6 +601,7 @@ impl Inner {
             chunk: 0,
             text: String::new(),
             caption: None,
+            style: None,
             ref_wavs: Vec::new(),
             seed: Some(0),
             spec: None,
@@ -682,6 +687,11 @@ impl Inner {
 
     // ---------- TTS ----------
 
+    /// 設定で選ばれている TTS モデルが v5 か(表現の指示を絵文字ではなくタグで書く)
+    fn model_is_v5(&self) -> bool {
+        crate::tts::model_is_v5(crate::say::current_model(&self.cfg()))
+    }
+
     fn resolve_voice(&self, caption: Option<&str>, ref_wavs: Option<&[String]>) -> (Option<String>, Vec<String>) {
         let cfg = self.cfg();
         let caption = caption
@@ -764,12 +774,13 @@ impl Inner {
             return;
         }
 
-        let (mut caption, ref_wavs) = self.resolve_voice(p.caption.as_deref(), p.ref_wavs.as_deref());
+        let (caption, ref_wavs) = self.resolve_voice(p.caption.as_deref(), p.ref_wavs.as_deref());
         let delivery = p.delivery.clone();
-        if let Some(d) = &delivery {
-            caption = d.caption(caption.as_deref());
-        }
+        let style = delivery.as_ref().and_then(|d| d.style.clone());
+        // 記録に残す caption(声質に話し方を重ねたもの)
+        let take_caption = compose_caption(caption.as_deref(), style.as_deref());
         let cfg = self.cfg();
+        let v5 = self.model_is_v5();
         let mut sampling: Map<String, Value> = get(&cfg, "tts", "sampling").as_object().cloned().unwrap_or_default();
         if let Some(scale) = delivery.as_ref().and_then(|d| d.duration_scale) {
             apply_delivery_scale(&mut sampling, scale);
@@ -789,7 +800,7 @@ impl Inner {
                     accepted: now(),
                     speech_end: p.speech_end,
                     open: false,
-                    take: TakeParts { texts: chunks.clone(), caption: caption.clone(), ..Default::default() },
+                    take: TakeParts { texts: chunks.clone(), caption: take_caption, ..Default::default() },
                 },
             );
             request
@@ -824,7 +835,7 @@ impl Inner {
                 continue;
             }
             let chunk_text = match &delivery {
-                Some(d) => d.annotated_text(chunk_text),
+                Some(d) => d.annotated_text(chunk_text, v5),
                 None => chunk_text.clone(),
             };
             self.queue.push(TtsJob {
@@ -832,6 +843,7 @@ impl Inner {
                 chunk: i as u32,
                 text: chunk_text,
                 caption: caption.clone(),
+                style: style.clone(),
                 ref_wavs: ref_wavs.clone(),
                 seed: Some(seed),
                 spec: None,
@@ -907,6 +919,7 @@ impl Inner {
             chunk: 0,
             text: candidate,
             caption,
+            style: None,
             ref_wavs,
             seed: Some(seed),
             spec: Some(id),
@@ -1038,13 +1051,12 @@ impl Inner {
             u.open = Some(OpenRequest { request, next_chunk: 0, seed: Self::request_seed(self.voice_seed()), caption, ref_wavs });
         }
         let o = u.open.as_mut().expect("opened above");
-        let mut caption = o.caption.clone();
+        let caption = o.caption.clone();
+        let style = delivery.and_then(|d| d.style.clone());
+        let v5 = self.model_is_v5();
         let mut sampling: Map<String, Value> = get(&self.cfg(), "tts", "sampling").as_object().cloned().unwrap_or_default();
-        if let Some(d) = delivery {
-            caption = d.caption(caption.as_deref());
-            if let Some(scale) = d.duration_scale {
-                apply_delivery_scale(&mut sampling, scale);
-            }
+        if let Some(scale) = delivery.and_then(|d| d.duration_scale) {
+            apply_delivery_scale(&mut sampling, scale);
         }
         {
             let mut pend = lock(&self.pending);
@@ -1052,8 +1064,8 @@ impl Inner {
                 info.total += chunks.len() as u32;
                 info.open = keep_open;
                 info.take.texts.extend(chunks.iter().cloned());
-                if delivery.is_some() {
-                    info.take.caption = caption.clone();
+                if let Some(d) = delivery {
+                    info.take.caption = d.caption(caption.as_deref());
                 }
             }
         }
@@ -1061,8 +1073,9 @@ impl Inner {
             self.queue.push(TtsJob {
                 request: o.request,
                 chunk: o.next_chunk,
-                text: delivery.map_or_else(|| chunk_text.clone(), |d| d.annotated_text(chunk_text)),
+                text: delivery.map_or_else(|| chunk_text.clone(), |d| d.annotated_text(chunk_text, v5)),
                 caption: caption.clone(),
+                style: style.clone(),
                 ref_wavs: o.ref_wavs.clone(),
                 seed: Some(o.seed),
                 spec: None,
@@ -1296,7 +1309,7 @@ impl Inner {
         let default_sampling = get(&cfg, "tts", "sampling").as_object().cloned().unwrap_or_default();
         let sampling = job.sampling.as_ref().unwrap_or(&default_sampling);
         check_sampling_overrides(sampling)?;
-        engine.synthesize(&TtsRequest { text: &job.text, caption: job.caption.as_deref(), ref_wavs: &job.ref_wavs, seed: job.seed, sampling })
+        engine.synthesize(&TtsRequest { text: &job.text, caption: job.caption.as_deref(), style: job.style.as_deref(), ref_wavs: &job.ref_wavs, seed: job.seed, sampling })
     }
 
     fn run_spec_job(&self, job: &TtsJob) {
@@ -1347,6 +1360,7 @@ impl Inner {
                     chunk: 0,
                     text,
                     caption: job.caption.clone(),
+                    style: job.style.clone(),
                     ref_wavs: job.ref_wavs.clone(),
                     seed: job.seed,
                     spec: None,

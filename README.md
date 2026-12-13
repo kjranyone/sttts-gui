@@ -157,14 +157,17 @@ sttts-say speak --text "ねえ、聞いて!" --voice mio --style "興奮気味�
 sttts-say render ep1.jsonl          # a whole script (JSONL); only changed lines are re-synthesized
 sttts-say audition --text "はじめまして" --caption "明るい少女の声" --count 6
 sttts-say voice save mio --from <chosen take>.wav   # pin the character with the take as reference audio
-sttts-say model use v4.1-small      # switch to the higher-quality RF model (slower; recorded once)
+sttts-say model use v5-small        # switch to the higher-quality RF model (slower; recorded once)
 ```
 
 `sttts-say model list` shows the models you can choose:
 
 | Model | Download | Use |
 |---|---|---|
-| `v4.1-small-mf` (default) | 3.1 GB | MeanFlow, 4 steps. Fast enough for conversation |
+| `v5-small-mf` (default) | 4.8 GB | The MeanFlow version of [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small), 4 steps. Fast enough for conversation. Delivery is written as tags in the text (`[cheerful, animated]`, `<whisper>…</whisper>`) instead of emoji. Cannot design a voice from a caption (use reference audio) |
+| `v5-small` | 4.7 GB | The RF version of v5 Small (40 steps with guidance, 1.2B parameters). The most expressive, and can design a voice from a caption. About 20x the computation; up to 60 seconds per chunk |
+| `v5-small-int8` | 1.4 GB | `v5-small` with int8 weights, for GPUs with little memory |
+| `v4.1-small-mf` | 3.1 GB | The previous default. MeanFlow, 4 steps; delivery is written as emoji. Smaller download and less GPU memory than v5 |
 | `v4.1-small` | 3.1 GB | RF, 40 steps with guidance. More accurate kanji reading and voice cloning, about 20x the computation |
 | `v4.1-small-int8` | 0.9 GB | `v4.1-small` with int8 weights: about a quarter of the GPU memory for its main layers, for GPUs with little memory |
 | `v4.1-anime` | 3.1 GB | `v4.1-small` fine-tuned on anime-style speech by [phasefield-audio](https://huggingface.co/phasefield-audio/Irodori-TTS-v4.1-Anime). Captions and emoji may act differently from `v4.1-small` |
@@ -180,7 +183,9 @@ Prebuilt binaries are on [Releases](https://github.com/kjranyone/sttts-gui/relea
 
 | Role | Model | Runs on | Notes |
 |---|---|---|---|
-| TTS | [Irodori-TTS v4.1 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | GPU (burn / wgpu) | Default. RTF ≈ 0.07–0.13 (Arc B580). No CPU inference |
+| TTS | [Irodori-TTS v5 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) | GPU (burn / wgpu) | Default. 4 steps. Tags in the text, a style caption, several reference audio files, up to 60 seconds per chunk. No CPU inference |
+| TTS | [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) (RF) and its [int8 version](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-Quantized) | GPU (burn / wgpu) | 40 steps with guidance (CFG). Can design a voice from a caption. For `sttts-say` and other offline use |
+| TTS | [Irodori-TTS v4.1 Small MeanFlow](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | GPU (burn / wgpu) | The previous default. RTF ≈ 0.07–0.13 (Arc B580) |
 | TTS | [Irodori-TTS v4.1 Small](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small) (RF) and its [int8 version](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-Quantized) | GPU (burn / wgpu) | 40 steps with guidance (CFG): more accurate, about 20x the computation. For `sttts-say` and other offline use |
 | TTS | [Irodori-TTS v4 Large](https://huggingface.co/Aratako/Irodori-TTS-v4-Large) (RF) and its [int8 version](https://huggingface.co/Aratako/Irodori-TTS-v4-Large-Quantized) | GPU (burn / wgpu) | 3.3B parameters, T5Gemma 2 text encoder ([Gemma Terms of Use](https://ai.google.dev/gemma/terms)) |
 | ASR | Nemotron 3.5 ASR streaming 0.6B | CPU (onnxruntime) | **Outputs punctuation**, whisper large-v3 class accuracy. Partial results continue from the previous computation, so they are cheap. Weak on runs of vowels only (e.g. 「あいうえお」) |
@@ -254,7 +259,7 @@ Privacy: see the [privacy policy](PRIVACY.md). In short, the programs send nothi
 
 ## Credits
 
-- [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) (MIT) with [v4.1-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) and [Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim) (MIT), and [SilentCipher](https://huggingface.co/sony/silentcipher) for watermarking. Each model card has ethical usage restrictions in addition to its license
+- [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) (MIT) with [v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) and [Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim) (MIT), and [SilentCipher](https://huggingface.co/sony/silentcipher) for watermarking. Each model card has ethical usage restrictions in addition to its license
 - [kotoba-whisper-v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0) (Apache-2.0)
 - Nemotron 3.5 ASR streaming (code Apache-2.0 / weights OpenMDW-1.1)
 - [silero-vad](https://github.com/snakers4/silero-vad) (MIT, `crates/audio/assets/LICENSE`)

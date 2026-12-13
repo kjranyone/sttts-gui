@@ -1,7 +1,7 @@
 //! サンプラ: MeanFlow(`meanflow.py::sample_euler_meanflow`)と RF + CFG(`rf.py::sample_euler_rf_cfg`)、
 //! 潜在の後処理(`unpatchify_latent`、`find_flattening_point`)。
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rand_distr::StandardNormal;
@@ -263,13 +263,19 @@ fn drop_condition(cond: &Conditions, which: &[Guided], speaker_uncond: &Option<(
             }
         }
     }
-    Conditions { text_state: ts, text_mask: tm, speaker_state: ss, speaker_mask: sm, caption_state: cs, caption_mask: cm }
+    Conditions { text_state: ts, text_mask: tm, speaker_state: ss, speaker_mask: sm, caption_state: cs, caption_mask: cm, ..cond.clone() }
 }
 
-/// 条件をバッチ方向に連結する(話者・キャプションの有無はすべて同じであること)
-fn cat_conditions(cs: &[Conditions]) -> Conditions {
+/// 条件をバッチ方向に連結する(各条件の有無と系列長はすべて同じであること。直前の音声は位置も同じ)
+pub(crate) fn cat_conditions(cs: &[Conditions]) -> Conditions {
     let cat3 = |f: &dyn Fn(&Conditions) -> Option<Tensor<3>>| cs.iter().map(f).collect::<Option<Vec<_>>>().map(|v| Tensor::cat(v, 0));
     let cat2 = |f: &dyn Fn(&Conditions) -> Option<Tensor<2>>| cs.iter().map(f).collect::<Option<Vec<_>>>().map(|v| Tensor::cat(v, 0));
+    let prefix = cs[0].prefix.as_ref().map(|p| crate::dit::PrefixCondition {
+        state: Tensor::cat(cs.iter().filter_map(|c| c.prefix.as_ref().map(|p| p.state.clone())).collect(), 0),
+        mask: Tensor::cat(cs.iter().filter_map(|c| c.prefix.as_ref().map(|p| p.mask.clone())).collect(), 0),
+        positions: p.positions.clone(),
+        frames: p.frames,
+    });
     Conditions {
         text_state: Tensor::cat(cs.iter().map(|c| c.text_state.clone()).collect(), 0),
         text_mask: Tensor::cat(cs.iter().map(|c| c.text_mask.clone()).collect(), 0),
@@ -277,6 +283,9 @@ fn cat_conditions(cs: &[Conditions]) -> Conditions {
         speaker_mask: cat2(&|c| c.speaker_mask.clone()),
         caption_state: cat3(&|c| c.caption_state.clone()),
         caption_mask: cat2(&|c| c.caption_mask.clone()),
+        style_state: cat3(&|c| c.style_state.clone()),
+        style_mask: cat2(&|c| c.style_mask.clone()),
+        prefix,
     }
 }
 
@@ -455,6 +464,312 @@ pub fn sample_euler_rf_cfg_padded(
             let _ = x.clone().slice([0..1, 0..1, 0..1]).into_data();
             eprintln!("[irodori]   rf step {i}: {:.1}ms (cfg {use_cfg})", t_step.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+    Ok(x)
+}
+
+/// v5 の RF サンプラの指定(原典 `CfgGuidance` と `sample_euler_rf_cfg` の引数)。
+///
+/// 条件は `min_t <= t <= max_t` の間だけ CFG を掛ける(t = 1 がノイズ)。効きの弱い条件(声・話し方の caption、タグ)は
+/// 始まりが遅い専用の `min_t_*` を持つ。タグはテキストの一部で、テキストの CFG `scale_text * (全部 − なし)` を
+/// 言葉 `(タグなし − なし)` とタグ `(全部 − タグなし)` に分け、タグの分に `scale_tag` を自分の区間で掛ける。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuidedRfOptions {
+    pub steps: usize,
+    pub scale_text: f32,
+    pub scale_speaker: f32,
+    pub scale_voice: f32,
+    pub scale_style: f32,
+    pub scale_tag: f32,
+    pub min_t: f64,
+    pub max_t: f64,
+    pub min_t_voice: f64,
+    pub min_t_style: f64,
+    pub min_t_tag: f64,
+    /// `Independent` か `Alternating`(v5 に joint は無い)
+    pub mode: CfgGuidanceMode,
+    pub truncation_factor: Option<f32>,
+    /// Temporal score rescaling の (k, sigma)
+    pub rescale: Option<(f32, f32)>,
+    pub speaker_kv: Option<SpeakerKvScale>,
+    pub speaker_uncond: SpeakerUncondMode,
+    pub schedule: TSchedule,
+}
+
+impl Default for GuidedRfOptions {
+    fn default() -> Self {
+        Self {
+            steps: 40,
+            scale_text: 3.0,
+            scale_speaker: 5.0,
+            scale_voice: 3.0,
+            scale_style: 5.0,
+            scale_tag: 5.0,
+            min_t: 0.5,
+            max_t: 1.0,
+            min_t_voice: 0.7,
+            min_t_style: 0.7,
+            min_t_tag: 0.7,
+            mode: CfgGuidanceMode::Independent,
+            truncation_factor: None,
+            rescale: None,
+            speaker_kv: None,
+            speaker_uncond: SpeakerUncondMode::Mask,
+            schedule: TSchedule::Linear,
+        }
+    }
+}
+
+impl GuidedRfOptions {
+    /// タグ専用の枝(タグを外したテキスト)が要るか(原典 `CfgGuidance.needs_tag_branch`): タグの倍率がテキストと違うか、
+    /// タグの区間がテキストより遅く始まるとき。そうでなければタグはテキストの CFG にそのまま従う。
+    pub fn needs_tag_branch(&self) -> bool {
+        let text = self.scale_text.max(0.0);
+        self.scale_tag != text || (text > 0.0 && self.min_t_tag > self.min_t)
+    }
+}
+
+/// サンプラの各ステップを覗く関数([`sample_euler_rf_guided_padded`] の `observer`)
+pub type StepObserver<'a> = &'a mut dyn FnMut(usize, Tensor<3>) -> Tensor<3>;
+
+/// v5 で CFG を掛ける条件(この順に足し込む)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Branch {
+    Text,
+    Speaker,
+    Voice,
+    Style,
+    Tag,
+}
+
+/// v5 の RF + CFG のオイラーサンプラ(原典 v5 の `sample_euler_rf_cfg`)。系列を `padded_len` に零詰めして実行する。
+///
+/// `cond` は条件ありの状態(None の条件は使わず、CFG も掛けない)。`untagged` はタグを外したテキストの状態とマスク
+/// (`cond.text_state` と同じ形)で、渡すとタグを自分の倍率と区間で導く。independent は、ステップごとに有効な条件の
+/// 組(条件あり + 外した版)を 1 バッチにまとめて 1 回の forward にする(区間の外の条件は計算しない)。
+/// alternating は有効な条件を 1 ステップに 1 つずつ順番に外す(タグはテキストの番に同乗する)。
+///
+/// `observer` は各ステップの前に (ステップ番号, その時点の潜在 `[B, seq_len, dim]`) で呼ばれ、返した潜在でそのステップを
+/// 進める(最後に、ステップ数と最終の潜在でもう一度呼ぶ)。参照との突き合わせ用: 誤差を増幅する設定でも、ステップごとに
+/// 参照の入力を与えれば 1 ステップぶんの一致を確かめられる。
+#[allow(clippy::too_many_arguments)]
+pub fn sample_euler_rf_guided_padded(
+    dit: &Dit,
+    cond: &Conditions,
+    untagged: Option<(Tensor<3>, Tensor<2>)>,
+    seq_len: usize,
+    padded_len: usize,
+    opts: &GuidedRfOptions,
+    noise: Option<Tensor<3>>,
+    seed: u64,
+    mut observer: Option<StepObserver>,
+) -> Result<Tensor<3>> {
+    ensure!(!dit.is_meanflow(), "sample_euler_rf_cfg needs an RF checkpoint (this one is MeanFlow)");
+    ensure!(padded_len >= seq_len, "padded_len < seq_len");
+    ensure!(opts.mode != CfgGuidanceMode::Joint, "Unsupported cfg_guidance_mode='joint'. Expected one of: independent, alternating.");
+    for (name, v) in [("min_t", opts.min_t), ("max_t", opts.max_t), ("min_t_voice", opts.min_t_voice), ("min_t_style", opts.min_t_style), ("min_t_tag", opts.min_t_tag)] {
+        ensure!(v.is_finite(), "cfg_{name} must be finite, got {v}");
+    }
+    let batch = cond.batch();
+    let dim = dit.cfg.patched_latent_dim();
+    let dev = dit.device().clone();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut x = match noise {
+        Some(n) => {
+            ensure!(n.dims() == [batch, seq_len, dim], "noise shape {:?} != {:?}", n.dims(), [batch, seq_len, dim]);
+            let _ = normal(&mut rng, [batch, seq_len, dim], &dev);
+            n
+        }
+        None => normal(&mut rng, [batch, seq_len, dim], &dev),
+    };
+    if let Some(f) = opts.truncation_factor {
+        x = x.mul_scalar(f);
+    }
+    if padded_len > seq_len {
+        x = Tensor::cat(vec![x, Tensor::<3>::zeros([batch, padded_len - seq_len, dim], &dev)], 1);
+    }
+    let sched = rf_schedule(opts.steps, opts.schedule)?;
+    let times: Vec<f64> = sched[..opts.steps].iter().map(|&t| f64::from(t)).collect();
+
+    // 導く条件と倍率(原典と同じ順: text, speaker, voice, style。倍率が正で、その条件があるものだけ)
+    let mut scales: Vec<(Branch, f32)> = Vec::new();
+    if opts.scale_text > 0.0 {
+        scales.push((Branch::Text, opts.scale_text));
+    }
+    if opts.scale_speaker > 0.0 && cond.speaker_state.is_some() {
+        scales.push((Branch::Speaker, opts.scale_speaker));
+    }
+    if opts.scale_voice > 0.0 && cond.caption_state.is_some() {
+        scales.push((Branch::Voice, opts.scale_voice));
+    }
+    if opts.scale_style > 0.0 && cond.style_state.is_some() {
+        scales.push((Branch::Style, opts.scale_style));
+    }
+    // タグの差 (全部 − タグなし) に掛ける係数。text*(全部−なし) + (tag_t − text_t)*(全部−タグなし) で、
+    // 言葉とタグを別々の倍率・区間にする
+    let text_scale = scales.iter().find(|(b, _)| *b == Branch::Text).map_or(0.0, |(_, s)| *s);
+    let tag_start = opts.min_t_tag.max(opts.min_t);
+    let tag_coefs: Vec<f32> = times
+        .iter()
+        .map(|&t| {
+            (if tag_start <= t && t <= opts.max_t { opts.scale_tag } else { 0.0 }) - (if opts.min_t <= t && t <= opts.max_t { text_scale } else { 0.0 })
+        })
+        .collect();
+    let untagged = untagged.filter(|_| tag_coefs.iter().any(|&c| c != 0.0));
+    if let Some((state, mask)) = &untagged {
+        ensure!(
+            state.dims() == cond.text_state.dims() && mask.dims() == cond.text_mask.dims(),
+            "untagged text shape {:?} != text shape {:?}",
+            state.dims(),
+            cond.text_state.dims()
+        );
+        scales.push((Branch::Tag, opts.scale_tag));
+    }
+
+    // 条件を外した版(マスクを全無効にする。話者の noise は状態をノイズに替えてマスクはそのまま)
+    let speaker_noise = match (&cond.speaker_state, opts.speaker_uncond) {
+        (Some(s), SpeakerUncondMode::Noise) => Some(normal(&mut rng, s.dims(), &dev).mul_scalar(std_all(s)?.max(1e-6))),
+        _ => None,
+    };
+    let dropped = |b: Branch| -> Conditions {
+        let mut c = cond.clone();
+        match b {
+            Branch::Text => c.text_mask = c.text_mask.zeros_like(),
+            Branch::Speaker => match &speaker_noise {
+                Some(n) => c.speaker_state = Some(n.clone()),
+                None => c.speaker_mask = c.speaker_mask.map(|m| m.zeros_like()),
+            },
+            Branch::Voice => c.caption_mask = c.caption_mask.map(|m| m.zeros_like()),
+            Branch::Style => c.style_mask = c.style_mask.map(|m| m.zeros_like()),
+            Branch::Tag => {
+                if let Some((state, mask)) = &untagged {
+                    c.text_state = state.clone();
+                    c.text_mask = mask.clone();
+                }
+            }
+        }
+        c
+    };
+
+    // ステップごとに有効な条件(タグは係数が 0 でないとき)
+    let active_per_step: Vec<Vec<Branch>> = times
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            scales
+                .iter()
+                .map(|(b, _)| *b)
+                .filter(|b| match b {
+                    Branch::Tag => tag_coefs[i] != 0.0,
+                    Branch::Voice => opts.min_t_voice <= t && t <= opts.max_t,
+                    Branch::Style => opts.min_t_style <= t && t <= opts.max_t,
+                    Branch::Text | Branch::Speaker => opts.min_t <= t && t <= opts.max_t,
+                })
+                .collect()
+        })
+        .collect();
+    let scale_of = |b: Branch, i: usize| -> f32 {
+        if b == Branch::Tag { tag_coefs[i] } else { scales.iter().find(|(x, _)| *x == b).map_or(0.0, |(_, s)| *s) }
+    };
+
+    let prep = |c: &Conditions| -> Result<Prepared> {
+        let mut p = dit.prepare(c, padded_len, seq_len)?;
+        if let Some(kv) = &opts.speaker_kv {
+            p.kv.scale_speaker(kv.scale, kv.max_layers);
+        }
+        Ok(p)
+    };
+    let independent = opts.mode == CfgGuidanceMode::Independent;
+    // 条件あり単独は、CFG の無いステップか alternating で使う
+    let mut cond_p = if !independent || active_per_step.iter().any(Vec::is_empty) { Some(prep(cond)?) } else { None };
+    // independent: 有効な条件の組ごとに 1 つ。alternating: 外す条件ごとに 1 つ
+    let mut prepared: std::collections::HashMap<Vec<Branch>, Prepared> = std::collections::HashMap::new();
+    if independent {
+        for names in &active_per_step {
+            if !names.is_empty() && !prepared.contains_key(names) {
+                let mut parts = vec![cond.clone()];
+                parts.extend(names.iter().map(|b| dropped(*b)));
+                prepared.insert(names.clone(), prep(&cat_conditions(&parts))?);
+            }
+        }
+    } else {
+        for (b, _) in &scales {
+            prepared.insert(vec![*b], prep(&dropped(*b))?);
+        }
+    }
+    // alternating の順番に入る条件(タグがあればテキストの番を必ず作る)
+    let has_tag = scales.iter().any(|(b, _)| *b == Branch::Tag);
+    let alternating: Vec<Branch> = [Branch::Text, Branch::Speaker, Branch::Voice, Branch::Style]
+        .into_iter()
+        .filter(|b| scales.iter().any(|(x, _)| x == b) || (*b == Branch::Text && has_tag))
+        .collect();
+
+    let mut speaker_kv_active = opts.speaker_kv.is_some();
+    let mods = dit.modulations(&sched[..opts.steps], None)?;
+    let trace = std::env::var_os("IRODORI_TRACE").is_some();
+    for i in 0..opts.steps {
+        let (t, next) = (sched[i], sched[i + 1]);
+        let active = &active_per_step[i];
+        if let Some(f) = observer.as_mut() {
+            let valid = f(i, x.clone().narrow(1, 0, seq_len));
+            ensure!(valid.dims() == [batch, seq_len, dim], "step observer returned shape {:?}", valid.dims());
+            x = if padded_len > seq_len { Tensor::cat(vec![valid, Tensor::<3>::zeros([batch, padded_len - seq_len, dim], &dev)], 1) } else { valid };
+        }
+        let t_step = std::time::Instant::now();
+        let cond_only = |x: &Tensor<3>| -> Result<Tensor<3>> { dit.forward_step(x.clone(), &mods, i, cond_p.as_ref().context("conditioned branch was not prepared")?) };
+        let mut v = if active.is_empty() {
+            cond_only(&x)?
+        } else if independent {
+            let pack = prepared.get(active).context("guidance branches were not prepared")?;
+            let v_all = dit.forward_step(Tensor::cat(vec![x.clone(); active.len() + 1], 0), &mods, i, pack)?;
+            let full = v_all.clone().narrow(0, 0, batch);
+            let mut v = full.clone();
+            for (g, b) in active.iter().enumerate() {
+                let v_drop = v_all.clone().narrow(0, (g + 1) * batch, batch);
+                v = v.add(full.clone().sub(v_drop).mul_scalar(scale_of(*b, i)));
+            }
+            v
+        } else {
+            let full = cond_only(&x)?;
+            let mut v = full.clone();
+            let tag_active = active.contains(&Branch::Tag);
+            // 区間の外の条件に番を渡さないよう、このステップで有効な条件だけで順番を回す
+            let turns: Vec<Branch> = alternating.iter().copied().filter(|b| active.contains(b) || (*b == Branch::Text && tag_active)).collect();
+            let turn = turns[i % turns.len()];
+            let guide = |b: Branch, v: Tensor<3>| -> Result<Tensor<3>> {
+                let p = prepared.get(&vec![b]).context("guidance branch was not prepared")?;
+                let v_drop = dit.forward_step(x.clone(), &mods, i, p)?;
+                Ok(v.add(full.clone().sub(v_drop).mul_scalar(scale_of(b, i))))
+            };
+            if active.contains(&turn) {
+                v = guide(turn, v)?;
+            }
+            if turn == Branch::Text && tag_active {
+                v = guide(Branch::Tag, v)?;
+            }
+            v
+        };
+        if let Some((k, sigma)) = opts.rescale {
+            v = temporal_score_rescale(v, &x, t, k, sigma);
+        }
+        if let Some(kv) = opts.speaker_kv.filter(|_| speaker_kv_active)
+            && next < kv.min_t
+            && t >= kv.min_t
+        {
+            let inv = 1.0 / kv.scale;
+            for p in prepared.values_mut().chain(cond_p.as_mut()) {
+                p.kv.scale_speaker(inv, kv.max_layers);
+            }
+            speaker_kv_active = false;
+        }
+        x = x.add(v.mul_scalar(next - t));
+        if trace {
+            let _ = x.clone().slice([0..1, 0..1, 0..1]).into_data();
+            eprintln!("[irodori]   rf step {i}: {:.1}ms (guided {active:?})", t_step.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    if let Some(f) = observer.as_mut() {
+        f(opts.steps, x.clone().narrow(1, 0, seq_len));
     }
     Ok(x)
 }

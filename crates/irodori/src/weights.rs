@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
@@ -33,14 +34,38 @@ pub enum Precision {
     F32,
 }
 
+#[derive(Clone)]
 pub struct Weights {
-    mmap: Mmap,
+    /// 複製(後から読む部品が持つ: [`Lazy`])は同じマップを共有する
+    mmap: Arc<Mmap>,
     base: usize,
     entries: HashMap<String, Entry>,
     metadata: HashMap<String, String>,
     /// 量子化した重み: 元の名前 → (qdata の名前, scale の名前)
     quantized: HashMap<String, (String, String)>,
     precision: Precision,
+}
+
+/// 初めて使うときに読み込む部品。v5 の caption 用バックボーン(fp32 で 1.2 GB)や続きの生成のエンコーダのように、
+/// 使わない発話のほうが多い重みを、使うまで GPU に置かない。読み込み方([`Weights`] の複製とデバイス)を抱えておく
+pub struct Lazy<T> {
+    cell: OnceLock<T>,
+    load: Box<dyn Fn() -> Result<T> + Send + Sync>,
+}
+
+impl<T> Lazy<T> {
+    pub fn new(load: impl Fn() -> Result<T> + Send + Sync + 'static) -> Self {
+        Self { cell: OnceLock::new(), load: Box::new(load) }
+    }
+
+    /// 読み込み済みならそれを、まだなら読み込んで返す(失敗したら次の呼び出しでやり直す)
+    pub fn get(&self) -> Result<&T> {
+        if self.cell.get().is_none() {
+            // 同時に 2 つが読み込んでも、先に入ったほうだけが残る
+            let _ = self.cell.set((self.load)()?);
+        }
+        Ok(self.cell.get().expect("set above"))
+    }
 }
 
 /// int8 weight-only の重み(torchao `Int8Tensor`)。`[out, in]` の値と、行ごとの scale
@@ -100,7 +125,7 @@ impl Weights {
             entries.insert(k.clone(), Entry { dtype, shape, start, end });
         }
         let quantized = quantized_tensors(&metadata, &entries).with_context(|| format!("{}", path.display()))?;
-        Ok(Self { mmap, base: 8 + n, entries, metadata, quantized, precision: Precision::F32 })
+        Ok(Self { mmap: Arc::new(mmap), base: 8 + n, entries, metadata, quantized, precision: Precision::F32 })
     }
 
     /// 全結合層の重みを置く精度を変える
@@ -196,14 +221,15 @@ impl Weights {
         Ok(Tensor::<D>::from_data(TensorData::new(data, shape), device))
     }
 
-    /// 整数テンソル(I64 / I32)を i64 の平坦ベクトルで返す(トークン ID など)。
+    /// 整数テンソル(I64 / I32 / I8 / BOOL)を i64 の平坦ベクトルで返す(トークン ID など)。
     pub fn i64_vec(&self, name: &str) -> Result<(Vec<usize>, Vec<i64>)> {
         let e = self.entry(name)?;
         let bytes = &self.mmap[self.base + e.start..self.base + e.end];
         let out: Vec<i64> = match e.dtype.as_str() {
             "I64" => bytes.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect(),
             "I32" => bytes.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap()) as i64).collect(),
-            "BOOL" => bytes.iter().map(|&b| b as i64).collect(),
+            "BOOL" | "U8" => bytes.iter().map(|&b| b as i64).collect(),
+            "I8" => bytes.iter().map(|&b| i64::from(b as i8)).collect(),
             other => bail!("unsupported int dtype {other} for {name}"),
         };
         Ok((e.shape.clone(), out))

@@ -59,7 +59,11 @@ GUI と同じ `data/backend.json` を読む(`tts.model` / `tts.num_steps` / `tts
 - 計測(Arc B580、v4.1-small-mf、短い 1 行): 直接実行は 1 回約 6 秒。常駐プロセスでは 1 回目が約 9 秒、2 回目以降が約 1.3 秒。
 
 モデルは `sttts-say model list` / `model use NAME` で選ぶ(`tts.model` に記録。フラグで毎回指定はしない)。CLI はリアルタイムでなくてよいので、
-GUI の既定(MeanFlow、4 ステップ)より遅くても正確な RF(`v4.1-small`、40 ステップ + CFG)を選べる。重みは最初の合成で取得する。
+既定(`v5-small-mf`、MeanFlow、4 ステップ)より遅くても表現豊かな RF(`v5-small`、40 ステップ + CFG)を選べる。重みは最初の合成で取得する。
+v5 のモデル(既定の `v5-small-mf` と `v5-small` / `v5-small-int8`)では、行の `style` を話し方の caption として声とは別に渡し、
+演技はテキストのタグ(`[cheerful, animated]`、`<whisper>…</whisper>`)で書く。声質の caption は、参照音声が無く RF のモデルのときだけ
+声の caption になり、それ以外(参照音声のある声、`v5-small-mf`)では話し方の caption に含めて渡す
+(詳細は `docs/irodori-annotations.md` の「v5 のモデル」)。caption から声を作る(`audition --caption`)には RF のモデルが要る。出力 JSON の `caption` は v4 系と同じ、声質に話し方を重ねた文のまま。
 モデルは増分レンダリングの比較キーに入っているので、切り替えた後の `render` は全行を撮り直す。未知のモデル名は合成前にエラーになる。
 GUI は自分の選択(詳細設定)をエンジンへ送るので、`tts.model` は事実上 CLI 用。
 sampling は `tts.sampling` → 声 → 行の順に重なる。声を指定しない行は `backend.json` の `voice` を使う。

@@ -17,7 +17,7 @@ use crate::config::ModelConfig;
 use crate::modernbert::{ModernBert, linear};
 use crate::t5gemma::T5Gemma2Encoder;
 use crate::tokenizer::{Encoded, Tokenizer};
-use crate::weights::Weights;
+use crate::weights::{Lazy, Weights};
 
 fn add_bias(x: Tensor<3>, b: &Tensor<1>) -> Tensor<3> {
     let n = b.dims()[0];
@@ -91,6 +91,11 @@ impl Backbone {
         }
     }
 
+    /// v5 の caption 用バックボーン(テキスト用とは別の重みの ModernBERT)
+    fn load_caption(w: &Weights, dev: &Device) -> Result<Self> {
+        Ok(Self::ModernBert(Box::new(ModernBert::load_prefixed(w, "pretrained_caption_backbone.backbone", dev)?)))
+    }
+
     /// `[B][S]` の ID とマスクから `last_hidden_state * mask`(`[B, S, hidden]`)
     pub fn forward(&self, ids: &[Vec<i64>], mask: &[Vec<bool>]) -> Tensor<3> {
         match self {
@@ -100,13 +105,19 @@ impl Backbone {
     }
 }
 
-/// バックボーン(text/caption 共有)+ 射影 + ノルム。
+/// バックボーン + 射影 + ノルム。v4 系は text と caption が 1 つのバックボーンを共有する。
+/// v5 は caption 専用のバックボーンを持ち、caption は声(Voice、重み名は `caption_*`)と話し方(Style、`style_*`)の 2 つ。
 pub struct TextConditioner {
     pub cfg: ModelConfig,
     backbone: Backbone,
+    /// v5: caption(声・話し方)用のバックボーン。None なら `backbone` を共有する(v4 系)。
+    /// caption の無い発話では要らないので、初めて caption を符号化するときに読み込む
+    caption_backbone: Option<Lazy<Backbone>>,
     text_encoder: ConditionProjector,
     text_norm: Tensor<1>,
     caption: Option<(ConditionProjector, Tensor<1>)>,
+    /// v5: 話し方の caption の射影とノルム
+    style: Option<(ConditionProjector, Tensor<1>)>,
     eps: f64,
     device: Device,
 }
@@ -117,7 +128,8 @@ impl TextConditioner {
         if cfg.text_encoder_type != "pretrained" {
             bail!("unsupported text_encoder_type {:?}", cfg.text_encoder_type);
         }
-        if cfg.pretrained_projector_type.as_deref() != Some("residual_mlp") {
+        // v5 は射影の種類が 1 つだけで、項目自体が無い
+        if !cfg.is_v5() && cfg.pretrained_projector_type.as_deref() != Some("residual_mlp") {
             bail!("unsupported pretrained_projector_type {:?}", cfg.pretrained_projector_type);
         }
         let eps = cfg.norm_eps;
@@ -132,7 +144,18 @@ impl TextConditioner {
         } else {
             None
         };
-        Ok(Self { cfg, backbone, text_encoder, text_norm, caption, eps, device: dev.clone() })
+        let (caption_backbone, style) = if cfg.is_v5() {
+            (
+                Some({
+                    let (w, dev) = (w.clone(), dev.clone());
+                    Lazy::new(move || Backbone::load_caption(&w, &dev))
+                }),
+                Some((ConditionProjector::load(w, "style_encoder", eps, dev)?, w.tensor::<1>("style_norm.weight", dev).context("style_norm")?)),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(Self { cfg, backbone, caption_backbone, text_encoder, text_norm, caption, style, eps, device: dev.clone() })
     }
 
     pub fn backbone(&self) -> &Backbone {
@@ -155,13 +178,30 @@ impl TextConditioner {
         rms_norm(proj, &self.text_norm, self.eps)
     }
 
+    /// caption 用のバックボーン(v4 系はテキストと共有、v5 は専用のものを必要になったときに読み込む)
+    fn caption_backbone(&self) -> Result<&Backbone> {
+        match &self.caption_backbone {
+            Some(lazy) => lazy.get().context("loading the caption backbone"),
+            None => Ok(&self.backbone),
+        }
+    }
+
     /// `caption_state = caption_norm(caption_encoder(backbone, ids, mask))`。`[B,S,caption_dim]`。
     /// キャプション条件が無効なモデルでは None。空キャプションは [`caption_inputs`] でマスク全 false にしておく。
-    pub fn encode_caption(&self, ids: &[Vec<i64>], mask: &[Vec<bool>]) -> Option<Tensor<3>> {
-        let (proj, norm) = self.caption.as_ref()?;
-        let state = self.backbone.forward(ids, mask);
+    pub fn encode_caption(&self, ids: &[Vec<i64>], mask: &[Vec<bool>]) -> Result<Option<Tensor<3>>> {
+        let Some((proj, norm)) = self.caption.as_ref() else { return Ok(None) };
+        let state = self.caption_backbone()?.forward(ids, mask);
         let p = proj.forward(state, mask_tensor(mask, &self.device));
-        Some(rms_norm(p, norm, self.eps))
+        Ok(Some(rms_norm(p, norm, self.eps)))
+    }
+
+    /// v5 の話し方の caption: `style_norm(style_encoder(caption_backbone, ids, mask))`。`[B,S,caption_dim]`。v4 系では None。
+    /// 声の caption は [`Self::encode_caption`](どちらも入力は `"Voice: "` / `"Style: "` を前に付けた文)。
+    pub fn encode_style(&self, ids: &[Vec<i64>], mask: &[Vec<bool>]) -> Result<Option<Tensor<3>>> {
+        let Some((proj, norm)) = self.style.as_ref() else { return Ok(None) };
+        let state = self.caption_backbone()?.forward(ids, mask);
+        let p = proj.forward(state, mask_tensor(mask, &self.device));
+        Ok(Some(rms_norm(p, norm, self.eps)))
     }
 }
 

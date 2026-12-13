@@ -31,6 +31,7 @@ pub mod gemm;
 pub mod modernbert;
 pub mod nn;
 pub mod pipeline;
+mod pipeline_v5;
 pub mod pth;
 pub mod sampler;
 pub mod t5gemma;

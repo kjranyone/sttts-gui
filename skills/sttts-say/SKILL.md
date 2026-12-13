@@ -40,7 +40,7 @@ The user handed you the task so that they do not have to make these choices. Dec
   `caption` describes *who* is speaking (timbre, age, character). The keys are `caption`, `seed`, `sampling` and `source` (where a saved voice came from; a record only). Other keys are errors.
   A voice may have no `caption`. The eight general bundled presets (`genki` … `tsundere`) have none: their reference audio alone defines the speaker. The thirty anime-style bundled presets keep the caption of the voice they were designed with.
 - **Line**: `text` + optional `voice`, `style` (how this line is delivered), `caption` (replaces the voice caption), `seed`, `sampling`.
-  The model receives `caption` as `"<voice caption>。話し方は<style>。"`. Without a voice caption it is only `"話し方は<style>。"`, and without a style only the voice caption.
+  The v4 models receive one `caption`: `"<voice caption>。話し方は<style>。"`. Without a voice caption it is only `"話し方は<style>。"`, and without a style only the voice caption. The v5 models (the default) take the voice and the style separately; see [The v5 models](#the-v5-models).
 - **Take**: every output `X.wav` gets `X.json` with the full settings and the seed actually used. Any take can be reproduced (`--like`) or promoted to a voice (`voice save`).
 - **Seed**: a line without a `seed` (and whose voice has none) gets a random one when it is synthesized. `render` keeps that take while the line is unchanged, but editing the line (text, `style`, `sampling`, ...) draws a new seed. To change only the delivery and keep the seed, write the take's `seed` (from `X.json` or the result) into the line, or use `speak --like X.wav --style ...`, which keeps it.
 
@@ -49,7 +49,10 @@ The user handed you the task so that they do not have to make these choices. Dec
 - Put the character in the voice (`caption` / reference audio), and the acting in `style`. Write both in Japanese, short and concrete:
   - style: `囁くように`, `嬉しそうに弾んだ声で`, `怒りを抑えて低く`, `泣きそうになりながら`, `早口でまくしたてるように`
   - caption: `元気な十代の少年の声`, `穏やかな年配の男性ナレーター`, `透明感のある若い女性の声`
-- Emoji inside `text` also steer Irodori (e.g. `😭`, `😊`, `⏸️` for a pause, `🤭` for a giggle). See the repo's `docs/irodori-annotations.md`.
+- Acting inside a line goes in `text`. Check the current model first (`sttts-say model list`), because the notation differs:
+  - **v5 models (the default)**: tags in English, e.g. `[cheerful, animated]おはよう!`, `[pause]`, `<whisper>ここだけの話だよ。</whisper>`. See [The v5 models](#the-v5-models). Emoji do nothing here.
+  - **v4 models**: emoji, e.g. `😭`, `😊`, `⏸️` for a pause, `🤭` for a giggle. Tags are not understood (they would be read aloud or ignored).
+  - The full lists are in the repo's `docs/irodori-annotations.md`.
 - Speed: `"sampling": {"duration_scale": 1.2}` is slower, `0.85` is faster. Other Irodori options go in `sampling` with Irodori's own names; the reserved keys (`text`, `caption`, `ref_*`, `no_ref`, `seed`) are rejected.
 
 ## Commands
@@ -121,7 +124,10 @@ What this means for you:
 
 `sttts-say model list` shows the models, which one is current, and whether its weights are already downloaded.
 
-- `v4.1-small-mf` (default): MeanFlow, 4 steps. Fast; good for drafts and auditions.
+- `v5-small-mf` (default): Irodori-TTS v5, MeanFlow, 4 steps (4.8 GB download). Fast; good for drafts and for final lines with a voice that has reference audio. Delivery is written as tags. Cannot design a voice from a caption. See [The v5 models](#the-v5-models).
+- `v5-small`: v5, RF, 40 steps with guidance (CFG), 1.2B parameters (4.7 GB download). The most expressive, and the one that can design a voice from a caption; about 20 times the computation of `v5-small-mf`.
+- `v5-small-int8`: `v5-small` with int8 weights (1.4 GB download).
+- `v4.1-small-mf`: the previous default. MeanFlow, 4 steps; delivery is written as emoji. Smaller download (3.1 GB) and less GPU memory than v5.
 - `v4.1-small`: RF, 40 steps with guidance (CFG). Reads kanji and clones the reference voice more accurately, at about 20 times the computation. Prefer it for final renders when time allows.
 - `v4.1-small-int8`: `v4.1-small` with int8 weights, for GPUs with little memory (0.9 GB download).
 - `v4.1-anime`: `v4.1-small` fine-tuned on anime-style speech by phasefield-audio (MIT; not by the Irodori author). RF, as slow as `v4.1-small` (3.1 GB download). See [The anime model](#the-anime-model).
@@ -133,10 +139,12 @@ Which one to suggest:
 
 | The task needs | Use |
 |---|---|
-| Quick drafts, auditions, many lines fast | `v4.1-small-mf` |
-| Final narration or dialogue, accurate kanji reading | `v4.1-small` |
+| Quick drafts, many lines fast, with a voice that has reference audio | `v5-small-mf` (default) |
+| Final lines with the most expressive acting (whispers, emphasis, breaths, laughs, a change of mood mid-line) | `v5-small` |
+| Designing a new voice from a caption (auditions) | `v5-small` |
+| Emoji-based scripts written for v4, or accurate kanji reading on a smaller model | `v4.1-small` |
 | Anime-style character voices (アニメ調・キャラクターボイス) | `v4.1-anime` |
-| A voice designed from a caption alone, long reference audio | `v4-large` |
+| Long reference audio on a large GPU | `v4-large` |
 | Any of the above on a GPU with little memory | the `-int8` version |
 
 The v4 Large models are subject to the Gemma Terms of Use (`model use` prints the link); when you use them, include that link in your report.
@@ -160,13 +168,31 @@ The v4 Large models are subject to the Gemma Terms of Use (`model use` prints th
 - In your report, do not claim a delivery or emoji works on this model; say what you asked for.
 - It is a third-party fine-tune: name it as "Irodori-TTS v4.1 Anime by phasefield-audio" when the user asks where the voice model comes from. The ethical restrictions of the base model card (no impersonating real people) apply.
 
+### The v5 models
+
+`v5-small-mf` (the default), `v5-small` and `v5-small-int8` take different inputs from the v4 models. The commands and the script format are the same; what you write in them changes.
+
+- **Tags, not emoji.** Write delivery inside `text`, in English:
+  - Free-form tags in square brackets. A delivery tag at the start of a line, two or three descriptors separated by commas: `[calm, measured narration]`, `[shy, breathy]`, `[cheerful, animated]`. Event tags at the start or end of a line or after `、` `…` `。`: `[pause]`, `[soft inhalation]`, `[soft breathy giggle]`, `[sharp gasp]`.
+  - Range tags around the words they affect: `<whisper>…</whisper>`, `<emphasis>…</emphasis>`, `<soft>…</soft>`, `<fast>…</fast>`, `<slow>…</slow>`, `<stress>…</stress>`, `<forceful>…</forceful>`. Close a range tag within the same sentence: a long line is split into chunks at sentence ends, and a range tag does not carry into the next chunk.
+  - Example: `<soft>[tender, breathy]おかえりなさい。</soft>[soft breathy sigh]今日も一日、お疲れさま。`
+  - Use one or two tags for narration, three or four for character acting in a ten-second line. More examples: https://github.com/Aratako/Irodori-TTS/blob/main/docs/tag_examples.md
+- **`style` is the Style caption**, the delivery of the whole line, passed separately from the voice. A full sentence ending in `。` is passed as written (`落ち着いた丁寧な話し方。一定のペースで、明瞭に語る。`); a short phrase (`囁くように`) is wrapped as `話し方は囁くように。`. Text without tags tends to come out flat even with a style, so use tags for expressive lines.
+- **A voice is reference audio or a caption, not both.** v5 cannot use a voice caption together with reference audio, and `v5-small-mf` cannot use a voice caption at all. So:
+  - A voice with `NAME.wav`: the reference audio is the voice. Its caption is not dropped; it is passed in the Style caption together with `style` (the same sentence the v4 models receive).
+  - A voice with only caption + seed, on `v5-small` / `v5-small-int8`: the caption designs the voice (v5's Voice caption).
+  - A voice with only caption + seed, on `v5-small-mf`: nothing defines the speaker, so the voice changes from line to line (the caption only acts as style). Do not render lines this way; make reference audio first.
+- All of a voice's reference audio is used, not only the first file.
+- One chunk can be up to 60 seconds long.
+- The `caption` field in the output JSON stays the combined voice + style sentence, as on v4.
+
 ## Always synthesize with reference audio
 
 Reference audio is what keeps the output stable: the same person, the same timbre and level from line to line, and across models. A voice defined only by caption + seed drifts when the text changes and becomes a different person on another model. So **every line you produce should use a voice that has reference audio** (`ref_wav` is set in `sttts-say voice list`). Do not render lines from a caption alone, even a handful.
 
 1. **Use an existing voice when one fits.** `sttts-say voice list` shows the user's voices and 38 bundled presets with reference audio: eight general ones (`genki`, `kuudere`, `narrator`, `ojisan`, `oneesan`, `seinen`, `shounen`, `tsundere`) and thirty anime-style characters — 15 female (`idol`, `imouto`, `neko`, `gyaru`, `meganekko`, `ojousama`, `yandere`, `sukeban`, `maid`, `miko`, `warrior`, `sensei`, `witch`, `koakuma`, `queen`) and 15 male (`shota`, `bochama`, `hero`, `otaku`, `aniki`, `yankee`, `android`, `prince`, `senpai`, `samurai`, `megane`, `chuuni`, `elder`, `villain`, `butler`) — made with Irodori-TTS v4.1 Anime and v4.1 Small. For an anime-style character, start from the closest of these and put the details in `style` before auditioning new seeds. A preset close to the character, with the details in `style`, is better than no reference. The presets are built into the executable: any `sttts-say` command (e.g. `voice list`) writes the missing ones to `data/voices/` and says so on stderr. Do not fetch them from the repository. A preset that is still missing was deleted by the user and is not written again; make a voice instead (step 2).
 2. **Otherwise make one first**, before the lines:
-   1. Audition seeds: `sttts-say audition --text "はじめまして、ミオです。よろしくね。" --caption "明るい十代の女の子の声" --count 6`
+   1. Audition seeds: `sttts-say audition --text "はじめまして、ミオです。よろしくね。" --caption "明るい十代の女の子の声" --count 6`. Designing a voice from a caption needs an RF model: the default `v5-small-mf` cannot do it, so run `sttts-say model use v5-small` first (and switch back afterwards if you want the fast model for the lines; reference audio carries over).
    2. Pick one of the returned `takes[].out` yourself (see [Choosing a take without hearing it](#choosing-a-take-without-hearing-it)), and keep the others for your report.
    3. Save it: `sttts-say voice save mio --from <chosen take .wav>`. This copies the take as `data/voices/mio.wav` (reference audio) and stores its caption (without the per-line style) and seed in `mio.json`. Existing voices are never overwritten.
 3. **Then use only `--voice mio` / `"voice":"mio"`**, and change only `style` per line. Keep the voice's caption; a per-line `caption` that contradicts the reference makes the output less stable.

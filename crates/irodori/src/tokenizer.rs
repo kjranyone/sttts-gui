@@ -55,6 +55,28 @@ impl Tokenizer {
         Ok(enc.get_ids().iter().map(|&i| i64::from(i)).collect())
     }
 
+    /// v5 のトークナイズ(原典 `encode_strict`): 先頭に BOS(`add_bos`)を付けるだけで、切り詰めもパディングもしない。
+    /// トークンが無いか `limit` を超えるときはエラー(黙って切らない)。`name` はエラーに出す項目名。
+    pub fn encode_strict(&self, text: &str, limit: usize, add_bos: bool, name: &str) -> Result<Vec<i64>> {
+        if limit == 0 {
+            bail!("{name} token limit must be positive");
+        }
+        let mut ids = Vec::new();
+        if add_bos {
+            ids.push(self.bos_id.ok_or_else(|| anyhow!("tokenizer has no bos token but add_bos=true"))?);
+        }
+        ids.extend(self.encode(text)?);
+        if ids.is_empty() || ids.len() > limit {
+            bail!("{name}: {} tokens outside [1,{limit}]; truncation is disabled", ids.len());
+        }
+        Ok(ids)
+    }
+
+    /// 文字列 → トークン ID(語彙に無ければ None)
+    pub fn token_to_id(&self, token: &str) -> Option<i64> {
+        self.inner.token_to_id(token).map(i64::from)
+    }
+
     /// 先頭に BOS(`add_bos`)を付け、`max_length` まで右パディング(長すぎれば右を切る)。
     /// 戻り値は `[batch][max_length]` の ID とマスク。
     pub fn batch_encode(
