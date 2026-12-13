@@ -72,6 +72,12 @@ jobs:
           $dir = Get-ChildItem "$env:RUNNER_TEMP\asio" -Directory | Select-Object -First 1
           if (-not (Test-Path "$($dir.FullName)\common\asio.h")) { throw "ASIO SDK was not extracted" }
           "CPAL_ASIO_DIR=$($dir.FullName)" >> $env:GITHUB_ENV
+          # SDK 2.3.5 のヘッダは SDK のルートからの相対パスで include する(`host/pc/asiolist.h` など)。asio-sys(0.4.0)は
+          # host / common / host/pc しか include パスに入れないので、ルートを C++ のコンパイルと bindgen の両方に足す。
+          # bindgen は引数をシェルのように解釈して `\` を落とすので `/` 区切りで渡す
+          $root = $dir.FullName -replace '\\', '/'
+          "CXXFLAGS=-I$root" >> $env:GITHUB_ENV
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$root" >> $env:GITHUB_ENV
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test -p sttts-engine -p sttts-say -p sttts-i18n -p sttts-protocol -p sttts-hub
