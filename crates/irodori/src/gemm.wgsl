@@ -23,6 +23,13 @@ const BK: u32 = {{ bk }}u;
 var<workgroup> As: array<f32, {{ as_len }}>;
 var<workgroup> Bs: array<vec4<f32>, {{ bs_len }}>;
 
+// int8 を 4 つ詰めた u32(先頭が下位バイト)を f32 4 つに戻す。左シフトは u32 で行う(符号付きの左シフトのあふれは
+// MSL では未定義動作)、算術右シフトで符号を広げる
+fn unpack_i8(p: u32) -> vec4<f32> {
+    let s = bitcast<vec4<i32>>(vec4<u32>(p) << vec4<u32>(24u, 16u, 8u, 0u));
+    return vec4<f32>(s >> vec4<u32>(24u));
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
