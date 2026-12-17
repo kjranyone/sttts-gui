@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-17
+
+### Fixed
+
+- macOS (Metal): the int8 models, and every model synthesized with `tts.precision` `fp16` (the default for the v5 models), produced noise instead of speech. The matrix-multiply kernel for int8 / 16-bit weights wrote its weight tile one vector component at a time, and on Metal only the first component of each write took effect. The kernel now writes whole vectors; results on other GPUs are unchanged.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
@@ -150,7 +156,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reading aloud while you are still talking no longer stops for the rest of a long utterance when the recognizer revises text it has already read (e.g. Gemini adding spaces); it carries on from the same position.
 - Expression: "pausing as it goes" (間を取りながら) is no longer added to almost every utterance. Only gaps of 320 ms or more between speech count as pauses (ordinary breaks between phrases and the silence before/after the utterance no longer do), and only longer utterances (1.5 s or more of speech) get it.
 
-[Unreleased]: https://github.com/kjranyone/sttts-gui/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/kjranyone/sttts-gui/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/kjranyone/sttts-gui/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/kjranyone/sttts-gui/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/kjranyone/sttts-gui/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/kjranyone/sttts-gui/compare/v0.1.6...v0.1.7
