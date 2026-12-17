@@ -12,7 +12,8 @@ hound = "3.5.1"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native"] }
 rubato = "0.16"
 
-# ASIO(SDK はビルド時に asio-sys が自動取得する。bindgen 用に LLVM/libclang が必要)
+# ASIO。SDK は dev.ps1 / CI が展開して CPAL_ASIO_DIR を渡す(asio-sys 自身の取得は Expand-Archive を使い、
+# PowerShell 7 からだと空の %TEMP%\asio_sdk を残して失敗する)。bindgen 用に LLVM/libclang が必要
 [target.'cfg(windows)'.dependencies]
 cpal = { version = "0.18.2", features = ["asio"] }
 windows = { version = "0.62", features = ["Win32_Globalization"] }

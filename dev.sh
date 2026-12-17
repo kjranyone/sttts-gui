@@ -13,6 +13,7 @@
 #
 # cargo build runs every time (only changed crates are recompiled). The GUI is Windows-only;
 # on macOS / Linux only sttts-say is built (experimental).
+# On Windows the GUI build places the ASIO SDK the same way as CI (downloaded once, then reused).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -102,6 +103,72 @@ if [ "$COMMAND" = gui ] && [ "$WINDOWS" = 0 ]; then
 fi
 if [ "$DEBUG_BUILD" = 1 ]; then CONFIG=debug; else CONFIG=release; fi
 
+install_asio_sdk() {
+    # Same placement as dev.ps1 / CI. asio-sys's own fetch uses Expand-Archive, which fails when
+    # the build is started from PowerShell 7. SDK 2.3.5 headers include from the SDK root;
+    # asio-sys 0.4.0 does not add that path. bindgen drops `\`, so the include path uses `/`.
+    # LOCALAPPDATA is a Windows path (`C:\...`); cygpath makes it a path bash can glob.
+    local cache_root dir d stage zip name root check
+    to_unix() {
+        if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else printf '%s\n' "$1"; fi
+    }
+    if [ -n "${CPAL_ASIO_DIR:-}" ]; then
+        check=$(to_unix "$CPAL_ASIO_DIR")
+        [ -f "$check/common/asio.h" ] || fail "CPAL_ASIO_DIR does not contain the ASIO SDK: $CPAL_ASIO_DIR"
+        dir=$check
+    else
+        cache_root=$(to_unix "${LOCALAPPDATA:-${USERPROFILE}/AppData/Local}/sttts-gui/asio")
+        dir=
+        if [ -d "$cache_root" ]; then
+            for d in "$cache_root"/*; do
+                [ -f "$d/common/asio.h" ] || continue
+                dir=$d
+                break
+            done
+        fi
+        if [ -z "$dir" ]; then
+            command -v curl >/dev/null 2>&1 || fail 'curl not found. It is needed to download the ASIO SDK.'
+            command -v tar >/dev/null 2>&1 || fail 'tar not found. It is needed to extract the ASIO SDK.'
+            step 'Fetching the ASIO SDK'
+            stage=$(mktemp -d)
+            zip=$stage/asio_sdk.zip
+            curl -fsSL -o "$zip" https://www.steinberg.net/asiosdk || { rm -rf "$stage"; fail 'Could not download the ASIO SDK'; }
+            tar -xf "$zip" -C "$stage" || { rm -rf "$stage"; fail 'ASIO SDK was not extracted'; }
+            dir=
+            for d in "$stage"/*; do
+                [ -d "$d" ] && [ -f "$d/common/asio.h" ] || continue
+                name=$(basename "$d")
+                mkdir -p "$cache_root"
+                rm -rf "$cache_root/$name"
+                mv "$d" "$cache_root/$name"
+                dir=$cache_root/$name
+                break
+            done
+            rm -rf "$stage"
+            [ -n "$dir" ] || fail 'ASIO SDK was not extracted'
+            step "ASIO SDK cached at $dir"
+        fi
+    fi
+    if command -v cygpath >/dev/null 2>&1; then
+        export CPAL_ASIO_DIR="$(cygpath -w "$dir")"
+        root="$(cygpath -m "$dir")"
+    else
+        export CPAL_ASIO_DIR="$dir"
+        root=${dir//\\//}
+    fi
+    add_build_flag() {
+        local cur="${!1-}"
+        if [ -z "$cur" ]; then
+            export "$1=$2"
+        elif ! printf '%s' "$cur" | grep -F -q -- "$2"; then
+            export "$1=$cur $2"
+        fi
+    }
+    add_build_flag CXXFLAGS "-I$root"
+    add_build_flag BINDGEN_EXTRA_CLANG_ARGS "-I$root"
+    add_build_flag BINDGEN_EXTRA_CLANG_ARGS "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+}
+
 build() {
     # One package per cargo call: building the GUI and sttts-say together would unify their features
     # and put the microphone / ASR code into sttts-say
@@ -123,6 +190,7 @@ fi
 
 # --- 2) GUI: build every time (cargo's incremental build finishes in seconds when nothing changed), then launch
 MODE="${MODE:-real}"
+install_asio_sdk
 build sttts-gui
 step "Launching sttts-gui (mode=$MODE, build=$CONFIG)"
 exec "$ROOT/target/$CONFIG/sttts-gui$EXE_SUFFIX" "--$MODE" ${APP_ARGS[@]+"${APP_ARGS[@]}"}
