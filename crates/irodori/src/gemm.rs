@@ -551,44 +551,61 @@ mod cube {
             Bs[kr * BNV + cv] = v;
         }";
 
-    /// B のタイルを `[N,K]` の binary16 から読む: 列 n の k 4 つ分(vec2<u32>)ずつ f32 に戻し、Bs[k][n] に置く
+    /// B のタイルを `[N,K]` の binary16 から読む: 列 4 本(vec4 1 つ分)の k 4 つ分ずつ f32 に戻し、レジスタの中で転置して
+    /// Bs[k][n/4] に vec4 のまま置く。共有メモリの vec4 の要素を動的な添字で書く(`Bs[i][n % 4] = …`)と、
+    /// Metal(wgpu → MSL)では 0 番目以外の要素への書き込みが効かないため、要素ごとには書かない
     const LOAD_B_F16: &str = "\
-        for (var l = tid; l < BNV * BK; l += 256u) {
-            let nl = l / (BK / 4u);
+        for (var l = tid; l < BNV * (BK / 4u); l += 256u) {
+            let cv = l / (BK / 4u);
             let kq = l % (BK / 4u);
-            let gn = colv0 * 4u + nl;
+            let gc = colv0 + cv;
             let gk = k0 + kq * 4u;
-            var v = vec4<f32>(0.0);
-            if (gn < n_dim && gk < k_end) {
-                let p = b[b_off + gn * kv + gk / 4u];
-                v = vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
+            var c0 = vec4<f32>(0.0);
+            var c1 = vec4<f32>(0.0);
+            var c2 = vec4<f32>(0.0);
+            var c3 = vec4<f32>(0.0);
+            if (gc < nv && gk < k_end) {
+                let at = b_off + gc * 4u * kv + gk / 4u;
+                let p0 = b[at];
+                let p1 = b[at + kv];
+                let p2 = b[at + 2u * kv];
+                let p3 = b[at + 3u * kv];
+                c0 = vec4<f32>(unpack2x16float(p0.x), unpack2x16float(p0.y));
+                c1 = vec4<f32>(unpack2x16float(p1.x), unpack2x16float(p1.y));
+                c2 = vec4<f32>(unpack2x16float(p2.x), unpack2x16float(p2.y));
+                c3 = vec4<f32>(unpack2x16float(p3.x), unpack2x16float(p3.y));
             }
-            let base = kq * 4u * BNV + nl / 4u;
-            let cn = nl % 4u;
-            Bs[base][cn] = v.x;
-            Bs[base + BNV][cn] = v.y;
-            Bs[base + 2u * BNV][cn] = v.z;
-            Bs[base + 3u * BNV][cn] = v.w;
+            let base = kq * 4u * BNV + cv;
+            Bs[base] = vec4<f32>(c0.x, c1.x, c2.x, c3.x);
+            Bs[base + BNV] = vec4<f32>(c0.y, c1.y, c2.y, c3.y);
+            Bs[base + 2u * BNV] = vec4<f32>(c0.z, c1.z, c2.z, c3.z);
+            Bs[base + 3u * BNV] = vec4<f32>(c0.w, c1.w, c2.w, c3.w);
         }";
 
-    /// B のタイルを `[N,K/4]` の詰めた int8 から読む: 列 n の k 4 つ分(u32)を符号付きで取り出して f32 にし、Bs[k][n] に置く
+    /// B のタイルを `[N,K/4]` の詰めた int8 から読む: 列 4 本の k 4 つ分(u32 1 つずつ)を符号付きで取り出して f32 にし、
+    /// [`LOAD_B_F16`] と同じくレジスタの中で転置して Bs[k][n/4] に vec4 のまま置く
     const LOAD_B_I8: &str = "\
-        for (var l = tid; l < BNV * BK; l += 256u) {
-            let nl = l / (BK / 4u);
+        for (var l = tid; l < BNV * (BK / 4u); l += 256u) {
+            let cv = l / (BK / 4u);
             let kq = l % (BK / 4u);
-            let gn = colv0 * 4u + nl;
+            let gc = colv0 + cv;
             let gk = k0 + kq * 4u;
-            var v = vec4<f32>(0.0);
-            if (gn < n_dim && gk < k_end) {
-                let p = bitcast<i32>(b[b_off + gn * kv + gk / 4u]);
-                v = vec4<f32>(vec4<i32>(p << 24u, p << 16u, p << 8u, p) >> vec4<u32>(24u));
+            var c0 = vec4<f32>(0.0);
+            var c1 = vec4<f32>(0.0);
+            var c2 = vec4<f32>(0.0);
+            var c3 = vec4<f32>(0.0);
+            if (gc < nv && gk < k_end) {
+                let at = b_off + gc * 4u * kv + gk / 4u;
+                c0 = unpack_i8(b[at]);
+                c1 = unpack_i8(b[at + kv]);
+                c2 = unpack_i8(b[at + 2u * kv]);
+                c3 = unpack_i8(b[at + 3u * kv]);
             }
-            let base = kq * 4u * BNV + nl / 4u;
-            let cn = nl % 4u;
-            Bs[base][cn] = v.x;
-            Bs[base + BNV][cn] = v.y;
-            Bs[base + 2u * BNV][cn] = v.z;
-            Bs[base + 3u * BNV][cn] = v.w;
+            let base = kq * 4u * BNV + cv;
+            Bs[base] = vec4<f32>(c0.x, c1.x, c2.x, c3.x);
+            Bs[base + BNV] = vec4<f32>(c0.y, c1.y, c2.y, c3.y);
+            Bs[base + 2u * BNV] = vec4<f32>(c0.z, c1.z, c2.z, c3.z);
+            Bs[base + 3u * BNV] = vec4<f32>(c0.w, c1.w, c2.w, c3.w);
         }";
 
     impl KernelSource for Gemm {
