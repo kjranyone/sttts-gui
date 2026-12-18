@@ -2,7 +2,9 @@
 //! (`tools/reference/v5/dump_irodori_v5_ref.py`)と突き合わせる(CPU, fp32)。
 //! ケースは VA〜VE(素のテキスト / タグ + 声と話し方 / 参照音声 + 話し方 + タグ / alternating・sway・話者 K/V 強調・
 //! rescale・truncation・参照音声 2 本 / 続きの生成)。v5 Small MF(MeanFlow、`--mf` で出力)は MA / MB / MC / ME
-//! (素のテキスト / タグ + 話し方 / 参照音声 + 話し方 + タグ / 続きの生成)。CPU(flex)は遅いので `--release` で。
+//! (素のテキスト / タグ + 話し方 / 参照音声 + 話し方 + タグ / 続きの生成)。DeNA の PDD 蒸留版(`--pdd4` / `--pdd2`)は
+//! 4 ステップ版が PA / PB / PC / PE(素のテキスト / タグ + 声と話し方 / 参照音声 + 話し方 + タグ / 続きの生成)、
+//! 2 ステップ版が TB / TC。CPU(flex)は遅いので `--release` で。
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -122,11 +124,14 @@ fn v5_two_references_match_pytorch_per_stage() {
 fn v5_velocity_matches_pytorch() {
     let Some((_, r, ckpt, dev)) = setup() else { return };
     let dit = load_dit(&ckpt, &dev);
-    for case in cases() {
-        // VD は話者 K/V の強調が条件の外(K/V キャッシュ)に掛かっているので、全体のテストで確かめる
-        if case == "VD" {
-            continue;
-        }
+    // VD は話者 K/V の強調が条件の外(K/V キャッシュ)に掛かっているので、全体のテストで確かめる
+    let cases: Vec<String> = cases().into_iter().filter(|c| c != "VD").collect();
+    check_velocity(&r, &dit, &cases, &dev);
+}
+
+/// 参照に残った DiT の呼び出しのうち、条件のまとまりごとに最初とその次の 1 回を、同じ条件と入力で計算して比べる
+fn check_velocity(r: &Weights, dit: &Dit, cases: &[String], dev: &Device) {
+    for case in cases {
         let mut seen = std::collections::HashSet::new();
         for n in 0.. {
             let Ok((_, bundle)) = r.i64_vec(&format!("{case}.velocity.bundle.{n}")) else { break };
@@ -134,12 +139,12 @@ fn v5_velocity_matches_pytorch() {
             if !seen.insert((bundle[0], n > 0 && seen.contains(&(bundle[0], false)))) {
                 continue;
             }
-            let cond = conditions(&r, &format!("{case}.velocity.cond{}", bundle[0]), &dev);
-            let x_t = t3(&r, &format!("{case}.velocity.in.x_t.{n}"), &dev);
-            let t = r.tensor::<1>(&format!("{case}.velocity.in.t.{n}"), &dev).unwrap();
+            let cond = conditions(r, &format!("{case}.velocity.cond{}", bundle[0]), dev);
+            let x_t = t3(r, &format!("{case}.velocity.in.x_t.{n}"), dev);
+            let t = r.tensor::<1>(&format!("{case}.velocity.in.t.{n}"), dev).unwrap();
             let t0 = Instant::now();
             let out = dit.forward_with_encoded_conditions(x_t, t, None, &cond, None).unwrap();
-            let want = to_vec(t3(&r, &format!("{case}.velocity.out.{n}"), &dev));
+            let want = to_vec(t3(r, &format!("{case}.velocity.out.{n}"), dev));
             assert_close(&format!("{case} velocity.{n} batch={} ({:.2?})", cond.batch(), t0.elapsed()), &to_vec(out), &want, 1e-4);
         }
     }
@@ -237,6 +242,31 @@ fn case_request(case: &str, dir: &std::path::Path) -> SamplingRequest {
             r.cfg_scale_tag = 3.0;
             r.cfg_min_t_tag = 0.5;
         }
+        // PDD4_CASES / PDD2_CASES(ステップ数はモデルで決まる)
+        "PA" => {
+            r.text = TEXT.into();
+            r.num_steps = None;
+            r.seed = Some(70);
+        }
+        "PB" | "TB" => {
+            r.num_steps = None;
+            r.seed = Some(if case == "PB" { 71 } else { 81 });
+            r.voice_caption = Some(VOICE.into());
+            r.style_caption = Some(STYLE.into());
+        }
+        "PC" | "TC" => {
+            r.num_steps = None;
+            r.seed = Some(if case == "PC" { 72 } else { 82 });
+            r.style_caption = Some(STYLE.into());
+            r.ref_wav = Some(dir.join("ref.wav"));
+        }
+        "PE" => {
+            r.text = "そして、次の話です。".into();
+            r.original_text = Some(TEXT.into());
+            r.continuation_wav = Some(dir.join("prefix.wav"));
+            r.num_steps = None;
+            r.seed = Some(73);
+        }
         other => panic!("unknown case {other}"),
     }
     r
@@ -279,6 +309,35 @@ fn v5_meanflow_end_to_end_matches_pytorch() {
     let req = SamplingRequest { text: TEXT.into(), voice_caption: Some(VOICE.into()), ..Default::default() };
     let err = tts.synthesize(&req).unwrap_err().to_string();
     assert!(err.contains("without voice captions"), "{err}");
+}
+
+/// DeNA の PDD 蒸留版(4 ステップ / 2 ステップ)。構造は v5 Small(RF)と同じで、出力層がステップごとの速度の head を
+/// 持つ。DiT 単体(全 head の出力)と、通しの合成(ステップごとに対応する head を使う)を確かめる。ステップ数は固定で、
+/// 指定の `num_steps` は使わない
+#[test]
+fn v5_pdd_end_to_end_matches_pytorch() {
+    for (steps, flag, cases) in [(4, "--pdd4", &["PA", "PB", "PC", "PE"][..]), (2, "--pdd2", &["TB", "TC"][..])] {
+        let repo = format!("dena-ai/Irodori-TTS-v5-Small-PDD-{steps}step");
+        let Some((dir, r, ckpt)) = variant(&format!("IRODORI_V5_PDD{steps}_REF_DIR"), &format!("irodori-ref-v5-pdd{steps}"), flag, &repo, "model.safetensors") else {
+            continue;
+        };
+        let dev = device();
+        let cases: Vec<String> = cases.iter().map(|c| c.to_string()).collect();
+        let dit = load_dit(&ckpt, &dev);
+        assert_eq!(dit.pdd_steps(), Some(steps));
+        check_velocity(&r, &dit, &cases, &dev);
+        drop(dit);
+        let Some(tts) = end_to_end(&dir, &r, &ckpt.join("model.safetensors"), &dev, false, &cases) else { return };
+        assert_eq!(tts.pdd_steps(), Some(steps));
+        for case in &cases {
+            let calls = (0..).take_while(|n| r.f32_vec(&format!("{case}.velocity.in.t.{n}")).is_ok()).count();
+            assert_eq!(calls, steps, "{case}: one DiT call per step");
+        }
+        // ステップ数の指定は使わず、知らせる
+        let req = SamplingRequest { text: TEXT.into(), num_steps: Some(40), seconds: Some(1.0), watermark: false, ..Default::default() };
+        let out = tts.synthesize(&req).unwrap();
+        assert!(out.messages.iter().any(|m| m.contains("PDD") && m.contains(&steps.to_string())), "{:?}", out.messages);
+    }
 }
 
 /// v5 Small の int8 weight-only。参照は int8 の重みを `qdata * scale` で fp32 に戻して fp32 で動かしたもの。

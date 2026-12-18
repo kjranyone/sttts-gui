@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Models `v5-small-pdd4` and `v5-small-pdd2`: Irodori-TTS v5 Small distilled by DeNA with Parallel Decoding Distillation (PDD), in 4 and 2 fixed steps (4.7 GB each). They need about as much computation as `v5-small-mf`, and unlike it they can design a voice from a caption (without reference audio). Choose one under Advanced settings or with `sttts-say model use v5-small-pdd4`. `sttts-say model list` reports their `method` as `pdd`.
+
 ## [0.2.1] - 2026-12-17
 
 ### Fixed

@@ -294,7 +294,7 @@ pub fn list_models(cfg: &Value) -> Vec<Value> {
                 "model": m.alias,
                 "repo": m.repo,
                 "current": m.alias == current,
-                "method": if m.meanflow { "meanflow" } else { "rf" },
+                "method": m.sampler.name(),
                 "default_steps": m.default_steps(),
                 "download_mb": m.download_mb,
                 "downloaded": irodori::hub::find_snapshot(m.repo, &irodori::pipeline::model_files(m.weights)).is_some(),

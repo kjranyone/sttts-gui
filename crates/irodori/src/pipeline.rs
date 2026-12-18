@@ -387,9 +387,14 @@ impl Tts {
         Ok(())
     }
 
-    /// MeanFlow のモデルか(false なら RF。既定のステップ数と CFG の扱いが違う)
+    /// MeanFlow のモデルか(false なら RF か PDD。既定のステップ数と CFG の扱いが違う)
     pub fn is_meanflow(&self) -> bool {
         self.cfg.is_meanflow()
+    }
+
+    /// PDD の蒸留版(v5)なら、そのステップ数(固定。誘導は重みに蒸留済み)
+    pub fn pdd_steps(&self) -> Option<usize> {
+        self.dit.pdd_steps()
     }
 
     /// v5 のモデルか(タグ、声と話し方の caption の分離、続きの生成、複数の参照音声が使える。v4 系の `caption` は使えない)

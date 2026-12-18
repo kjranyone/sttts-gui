@@ -48,14 +48,14 @@ Rust 製の分類器を足す場合の入り口は `crates/engine/src/performanc
 
 ## v5 のモデル
 
-[Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) は入力が変わった。`tts.model` が `v5-small-mf`(既定)/ `v5-small` / `v5-small-int8` のとき、このアプリは次のように渡す。
+[Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) は入力が変わった。`tts.model` が `v5-small-mf`(既定)/ `v5-small` / `v5-small-int8` / `v5-small-pdd4` / `v5-small-pdd2` のとき、このアプリは次のように渡す。
 
 | 指示 | v4 / v4.1 | v5 |
 | --- | --- | --- |
 | 文の中の演技 | 絵文字 | タグ。自由形式の `[cheerful, animated]`・`[pause]`・`[soft inhalation]` と、範囲タグ `<whisper>` `<emphasis>` `<soft>` `<fast>` `<slow>` `<stress>` `<forceful>`(`</whisper>` のように閉じる) |
 | 発話全体の話し方 | caption の後ろに「話し方は…。」と重ねる | 話し方の caption(Style caption)として声とは別に渡す。「。」で終わる文はそのまま、短い言い回しは「話し方は…。」の形にする |
 | 声 | 参照音声 + caption(声質) | 参照音声か caption(Voice caption)のどちらか一方。`v5-small-mf` は caption から声を作れない |
-| アプリの caption(GUI の「話し方」欄、声のファイルの `caption`) | そのまま caption | 参照音声が無く RF のモデルのときは Voice caption。それ以外(参照音声のある声、`v5-small-mf`)は、v4 系と同じ文(「<caption>。話し方は<style>。」)を Style caption にする |
+| アプリの caption(GUI の「話し方」欄、声のファイルの `caption`) | そのまま caption | 参照音声が無く、RF か PDD のモデルのときは Voice caption。それ以外(参照音声のある声、`v5-small-mf`)は、v4 系と同じ文(「<caption>。話し方は<style>。」)を Style caption にする |
 | 参照音声 | 先頭の 1 本 | 全部を指定の順につなぐ(合わせて `max_ref_seconds` まで) |
 | 1 回の長さ | 最長 30 秒 | 最長 60 秒 |
 

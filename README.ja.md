@@ -162,6 +162,8 @@ sttts-say model use v5-small        # 高品質な RF のモデルに切り替�
 | モデル | ダウンロード | 向き |
 |---|---|---|
 | `v5-small-mf`(既定) | 4.8 GB | [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) の MeanFlow 版、4 ステップ。会話に使える速さ。演技は絵文字ではなくテキストのタグ(`[cheerful, animated]`、`<whisper>…</whisper>`)で書く。caption から声を作ることはできない(参照音声を使う) |
+| `v5-small-pdd4` | 4.7 GB | DeNA が v5 Small を [Parallel Decoding Distillation](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-4step) で蒸留したもの、4 ステップ。`v5-small-mf` と同じ速さで、`v5-small-mf` と違い caption から声を作れる。ステップ数は変えられない |
+| `v5-small-pdd2` | 4.7 GB | PDD 版の [2 ステップ版](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step)。ステップ数は半分で、読みの正確さと自然さはわずかに落ちる |
 | `v5-small` | 4.7 GB | v5 Small の RF 版(40 ステップ + CFG、12 億パラメータ)。最も表現豊かで、caption から声も作れる。計算量は約 20 倍。1 チャンク最長 60 秒 |
 | `v5-small-int8` | 1.4 GB | `v5-small` の重みを int8 にしたもの。GPU メモリが少ない環境向け |
 | `v4.1-small-mf` | 3.1 GB | 以前の既定。MeanFlow、4 ステップ。演技は絵文字で書く。v5 よりダウンロードと GPU メモリが小さい |

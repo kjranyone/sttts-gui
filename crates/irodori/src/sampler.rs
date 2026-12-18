@@ -1,4 +1,5 @@
 //! サンプラ: MeanFlow(`meanflow.py::sample_euler_meanflow`)と RF + CFG(`rf.py::sample_euler_rf_cfg`)、
+//! PDD の蒸留版(DeNA のモデルカードの `sample_pdd`)、
 //! 潜在の後処理(`unpatchify_latent`、`find_flattening_point`)。
 
 use anyhow::{Context, Result, bail, ensure};
@@ -79,6 +80,49 @@ pub fn sample_euler_meanflow_padded(
         let (t, next) = (sched[i], sched[i + 1]);
         let v = dit.forward_step(x.clone(), &mods, i, &prepared)?;
         x = x.add(v.mul_scalar(next - t));
+    }
+    Ok(x)
+}
+
+/// PDD の時刻の列(DeNA のモデルカードの `pdd_schedule`)。学習で使った cosine 配分で、ノイズ(t=1)から音声(t=0)へ進む:
+/// `cos(πk/256)`(k = 0..=128、f64 で計算して f32 に。両端は 1 と 0 ちょうど)を `128 / steps` おきに取る
+pub fn pdd_schedule(steps: usize) -> Result<Vec<f32>> {
+    ensure!(steps > 0 && 128 % steps == 0, "PDD steps must divide 128, got {steps}");
+    let grid: Vec<f32> = (0..=128)
+        .map(|k| match k {
+            0 => 1.0,
+            128 => 0.0,
+            _ => (k as f64 * std::f64::consts::PI / 256.0).cos() as f32,
+        })
+        .collect();
+    Ok(grid.into_iter().step_by(128 / steps).collect())
+}
+
+/// PDD の Euler サンプラ(モデルカードの `sample_pdd`)。誘導は重みに蒸留済みなので、各ステップは条件付きの
+/// 順伝播 1 回で、出力に並んだ速度のうちそのステップの head を使う(`x += v_i * (t_{i+1} - t_i)`)。
+/// ステップ数はチェックポイントで決まる([`Dit::pdd_steps`])。系列の零詰めは [`sample_euler_meanflow_padded`] と同じ。
+pub fn sample_euler_pdd_padded(dit: &Dit, cond: &Conditions, seq_len: usize, padded_len: usize, noise: Option<Tensor<3>>, seed: u64) -> Result<Tensor<3>> {
+    let steps = dit.pdd_steps().context("sample_euler_pdd needs a PDD-distilled checkpoint")?;
+    ensure!(padded_len >= seq_len, "padded_len < seq_len");
+    let batch = cond.batch();
+    let dim = dit.cfg.patched_latent_dim();
+    let dev = dit.device();
+    let mut x = match noise {
+        Some(n) => {
+            ensure!(n.dims() == [batch, seq_len, dim], "noise shape {:?} != {:?}", n.dims(), [batch, seq_len, dim]);
+            n
+        }
+        None => initial_noise(batch, seq_len, dim, seed, dev),
+    };
+    if padded_len > seq_len {
+        x = Tensor::cat(vec![x, Tensor::<3>::zeros([batch, padded_len - seq_len, dim], dev)], 1);
+    }
+    let prepared = dit.prepare(cond, padded_len, seq_len)?;
+    let sched = pdd_schedule(steps)?;
+    let mods = dit.modulations(&sched[..steps], None)?;
+    for i in 0..steps {
+        let v = dit.forward_step(x.clone(), &mods, i, &prepared)?.reshape([batch, padded_len, steps, dim]).narrow(2, i, 1).reshape([batch, padded_len, dim]);
+        x = x.add(v.mul_scalar(sched[i + 1] - sched[i]));
     }
     Ok(x)
 }
@@ -323,6 +367,7 @@ pub fn sample_euler_rf_cfg_padded(
     seed: u64,
 ) -> Result<Tensor<3>> {
     ensure!(!dit.is_meanflow(), "sample_euler_rf_cfg needs an RF checkpoint (this one is MeanFlow)");
+    ensure!(dit.pdd_steps().is_none(), "sample_euler_rf_cfg needs an RF checkpoint (this one is PDD-distilled)");
     ensure!(padded_len >= seq_len, "padded_len < seq_len");
     let batch = cond.batch();
     let dim = dit.cfg.patched_latent_dim();
@@ -565,6 +610,7 @@ pub fn sample_euler_rf_guided_padded(
     mut observer: Option<StepObserver>,
 ) -> Result<Tensor<3>> {
     ensure!(!dit.is_meanflow(), "sample_euler_rf_cfg needs an RF checkpoint (this one is MeanFlow)");
+    ensure!(dit.pdd_steps().is_none(), "sample_euler_rf_cfg needs an RF checkpoint (this one is PDD-distilled)");
     ensure!(padded_len >= seq_len, "padded_len < seq_len");
     ensure!(opts.mode != CfgGuidanceMode::Joint, "Unsupported cfg_guidance_mode='joint'. Expected one of: independent, alternating.");
     for (name, v) in [("min_t", opts.min_t), ("max_t", opts.max_t), ("min_t_voice", opts.min_t_voice), ("min_t_style", opts.min_t_style), ("min_t_tag", opts.min_t_tag)] {
@@ -826,4 +872,20 @@ pub fn find_flattening_point(
 /// [`find_flattening_point`] の既定値版
 pub fn find_flattening_point_default(latent: &[f32], frames: usize, dim: usize) -> usize {
     find_flattening_point(latent, frames, dim, 20, 0.05, 0.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdd_schedule_takes_every_nth_point_of_the_cosine_grid() {
+        let c = |k: f64| (k * std::f64::consts::PI / 256.0).cos() as f32;
+        assert_eq!(pdd_schedule(4).unwrap(), vec![1.0, c(32.0), c(64.0), c(96.0), 0.0]);
+        assert_eq!(pdd_schedule(2).unwrap(), vec![1.0, c(64.0), 0.0]);
+        assert_eq!(pdd_schedule(1).unwrap(), vec![1.0, 0.0]);
+        for bad in [0, 3, 256] {
+            assert!(pdd_schedule(bad).is_err(), "{bad}");
+        }
+    }
 }
