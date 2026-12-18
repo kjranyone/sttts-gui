@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-18
+
 ### Added
 
 - Models `v5-small-pdd4` and `v5-small-pdd2`: Irodori-TTS v5 Small distilled by DeNA with Parallel Decoding Distillation (PDD), in 4 and 2 fixed steps (4.7 GB each). They need about as much computation as `v5-small-mf`, and unlike it they can design a voice from a caption (without reference audio). Choose one under Advanced settings or with `sttts-say model use v5-small-pdd4`. `sttts-say model list` reports their `method` as `pdd`.
@@ -160,7 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reading aloud while you are still talking no longer stops for the rest of a long utterance when the recognizer revises text it has already read (e.g. Gemini adding spaces); it carries on from the same position.
 - Expression: "pausing as it goes" (間を取りながら) is no longer added to almost every utterance. Only gaps of 320 ms or more between speech count as pauses (ordinary breaks between phrases and the silence before/after the utterance no longer do), and only longer utterances (1.5 s or more of speech) get it.
 
-[Unreleased]: https://github.com/kjranyone/sttts-gui/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/kjranyone/sttts-gui/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/kjranyone/sttts-gui/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/kjranyone/sttts-gui/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/kjranyone/sttts-gui/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/kjranyone/sttts-gui/compare/v0.1.7...v0.1.8
