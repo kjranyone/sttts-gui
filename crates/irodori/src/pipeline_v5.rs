@@ -21,7 +21,9 @@ use crate::codec::DEFAULT_NORMALIZE_DB;
 use crate::dit::Conditions;
 use crate::duration::{DurationInputsV5, frames_from_log};
 use crate::pipeline::{DECODE_CONTEXT, DECODE_WINDOW, SamplingRequest, SynthResult, Trace, Tts, bucket, load_audio, mask_tensor, to_host};
-use crate::sampler::{CfgGuidanceMode, GuidedRfOptions, find_flattening_point, sample_euler_meanflow_padded, sample_euler_rf_guided_padded};
+use crate::sampler::{
+    CfgGuidanceMode, GuidedRfOptions, find_flattening_point, sample_euler_meanflow_padded, sample_euler_pdd_padded, sample_euler_rf_guided_padded,
+};
 use crate::text::{normalize_text_v5, tag_dropout_text};
 use crate::watermark::IRODORI_PAYLOAD;
 
@@ -119,6 +121,8 @@ impl Tts {
         let (hop, sr) = (self.codec.hop, self.codec.sample_rate);
         let frames_to_seconds = |frames: usize| (frames * hop) as f64 / f64::from(sr);
         let meanflow = self.cfg.is_meanflow();
+        // PDD の蒸留版: 構造は RF と同じ(声の caption も使える)で、誘導は重みに蒸留済み、ステップ数は固定
+        let pdd_steps = self.dit.pdd_steps();
 
         // --- 指定の検査(原典 `check_condition_inputs` と `_plan_request`)
         ensure!(
@@ -135,7 +139,10 @@ impl Tts {
         ensure!(req.continuation_wav.is_none() || req.continuation_latent.is_none(), "Specify one continuation audio source");
         let continuation = req.continuation_wav.is_some() || req.continuation_latent.is_some();
         ensure!(continuation == filled(&req.original_text), "Continuation requires original_text and original audio");
-        let steps = req.num_steps.unwrap_or_else(|| self.cfg.default_num_steps());
+        let steps = match pdd_steps {
+            Some(n) => n,
+            None => req.num_steps.unwrap_or_else(|| self.cfg.default_num_steps()),
+        };
         ensure!(steps > 0, "num_steps must be > 0");
         ensure!(req.duration_scale.is_finite() && req.duration_scale > 0.0, "duration_scale must be > 0");
         ensure!(req.min_seconds.is_finite() && req.min_seconds > 0.0, "min_seconds must be > 0, got {}", req.min_seconds);
@@ -143,7 +150,7 @@ impl Tts {
         let clip_seconds = frames_to_seconds(clip.max_clip_frames);
         let mut max_seconds = req.max_seconds.map_or(clip_seconds, |m| m.min(clip_seconds));
         ensure!(max_seconds >= req.min_seconds, "max_seconds must be >= min_seconds, got min={} max={max_seconds}", req.min_seconds);
-        let guidance = if meanflow { None } else { Some(req.guided_rf_options(steps, uses_speaker, &mut messages)?) };
+        let guidance = if meanflow || pdd_steps.is_some() { None } else { Some(req.guided_rf_options(steps, uses_speaker, &mut messages)?) };
 
         // --- テキストと caption のトークナイズ(切り詰めない)
         let normalized = normalize_text_v5(&req.text);
@@ -303,6 +310,14 @@ impl Tts {
         };
         let padded_steps = bucket(latent_steps);
         let z = match &guidance {
+            None if pdd_steps.is_some() => {
+                messages.push(trf!(
+                    "info: PDD-distilled checkpoint uses distilled guidance with a fixed {steps} NFE; num_steps, runtime CFG and RF sampler controls are ignored.",
+                    "情報: PDD の蒸留版は重みに蒸留した誘導で、決まった {steps} 回だけ評価します。num_steps・実行時の CFG・RF サンプラの設定は使いません。",
+                    "信息:PDD 蒸馏模型使用蒸馏进权重的引导,固定评估 {steps} 次;忽略 num_steps、运行时 CFG 和 RF 采样器设置。"
+                ));
+                sample_euler_pdd_padded(&self.dit, &cond, latent_steps, padded_steps, noise, used_seed)?
+            }
             None => {
                 messages.push(trf!(
                     "info: MeanFlow checkpoint uses fused training-time CFG with {steps} NFE; runtime CFG and RF sampler controls are ignored.",
@@ -322,7 +337,16 @@ impl Tts {
         }
         .narrow(1, 0, latent_steps);
         let z_host = to_host(z.clone())?;
-        lap(if meanflow { "sample_meanflow" } else { "sample_rf" }, &mut t0);
+        lap(
+            if pdd_steps.is_some() {
+                "sample_pdd"
+            } else if meanflow {
+                "sample_meanflow"
+            } else {
+                "sample_rf"
+            },
+            &mut t0,
+        );
 
         // --- デコード・末尾トリム。続きの生成は、直前の音声の最後の 1 秒を左の文脈に付けて復号し、その分を捨てる
         let (decode_in, skip) = match &history {

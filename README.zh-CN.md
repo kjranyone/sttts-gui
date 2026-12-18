@@ -165,6 +165,8 @@ sttts-say model use v5-small        # 切换到高质量的 RF 模型(较慢;选
 | 模型 | 下载量 | 用途 |
 |---|---|---|
 | `v5-small-mf`(默认) | 4.8 GB | [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) 的 MeanFlow 版,4 步。速度足以用于对话。表演不用表情符号,而是用文本中的标签(`[cheerful, animated]`、`<whisper>…</whisper>`)书写。不能根据描述设计声音(请使用参考音频) |
+| `v5-small-pdd4` | 4.7 GB | DeNA 用 [Parallel Decoding Distillation](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-4step) 蒸馏的 v5 Small,4 步。速度与 `v5-small-mf` 相同,且与其不同,能根据描述设计声音。步数不可更改 |
+| `v5-small-pdd2` | 4.7 GB | PDD 模型的 [2 步版](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step):步数减半,读音准确度和自然度略低 |
 | `v5-small` | 4.7 GB | v5 Small 的 RF 版(40 步 + CFG,12 亿参数)。表现力最强,也能根据描述设计声音。计算量约为 20 倍。每块最长 60 秒 |
 | `v5-small-int8` | 1.4 GB | `v5-small` 的 int8 权重版,适合显存较少的环境 |
 | `v4.1-small-mf` | 3.1 GB | 以前的默认模型。MeanFlow,4 步。表演用表情符号书写。下载量与显存比 v5 小 |

@@ -3,11 +3,13 @@
 PyTorch の実行は CPU・fp32 のみ(XPU / GPU には触れない)。各ケースについて、推論の途中経過
 (トークン ID、2 つのバックボーン、条件エンコーダ、長さ予測、DiT の各回、codec、透かし)を safetensors に保存する。
 
-使い方:  cd tools/reference/v5 && uv run python dump_irodori_v5_ref.py [--mf | --int8] [出力ディレクトリ]
+使い方:  cd tools/reference/v5 && uv run python dump_irodori_v5_ref.py [--mf | --int8 | --pdd4 | --pdd2] [出力ディレクトリ]
 既定の出力先は <repo>/target/ の下:
   (なし)  irodori-ref-v5     v5 Small(RF + CFG)
   --mf    irodori-ref-v5-mf  v5 Small MF(MeanFlow)
   --int8  irodori-ref-v5-int8  v5 Small の int8 weight-only(重みを fp32 に戻して fp32 で動かす)
+  --pdd4  irodori-ref-v5-pdd4  DeNA の v5 Small PDD 4 ステップ版(モデルカードの差し替えで原典のランタイムを動かす)
+  --pdd2  irodori-ref-v5-pdd2  同じく 2 ステップ版
 
 キーは `<case>.<stage>.<n>[.<name>]`(`n` は同じ段が呼ばれた順)。DiT(`velocity`)は呼び出しごとに入力と出力を残し、
 条件(CFG の枝をまとめたもの)は初めて出てきたときだけ `velocity.cond<k>.*` に残す(`velocity.bundle.<n>` がその番号)。
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import shutil
 import sys
 from pathlib import Path
@@ -28,6 +31,7 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+import irodori_tts.checkpoint
 import irodori_tts.generation as generation
 import irodori_tts.inference_runtime as ir
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
@@ -86,11 +90,60 @@ INT8_CASES = {
     "IE": dict(text="そして、次の話です。", original_text=TEXT, continuation=True, seed=62, num_steps=6, cfg_scale_tag=3.0, cfg_min_t_tag=0.5),
 }
 
+# PDD(DeNA の v5 Small の蒸留版。DiT だけを蒸留し、出力層がステップごとの速度の head を持つ)。誘導は重みに蒸留済みで、
+# ステップ数は固定。声の caption を使える
+PDD4_CASES = {
+    "PA": dict(text=TEXT, seed=70),
+    "PB": dict(text=TAGGED, voice_caption=VOICE, style_caption=STYLE, seed=71),
+    "PC": dict(text=TAGGED, style_caption=STYLE, ref="one", seed=72),
+    "PE": dict(text="そして、次の話です。", original_text=TEXT, continuation=True, seed=73),
+}
+PDD2_CASES = {
+    "TB": dict(text=TAGGED, voice_caption=VOICE, style_caption=STYLE, seed=81),
+    "TC": dict(text=TAGGED, style_caption=STYLE, ref="one", seed=82),
+}
+
 MODES = {
     "rf": ("Aratako/Irodori-TTS-v5-Small", RF_CASES, "irodori-ref-v5"),
     "mf": ("Aratako/Irodori-TTS-v5-Small-MF", MF_CASES, "irodori-ref-v5-mf"),
     "int8": ("Aratako/Irodori-TTS-v5-Small-Quantized", INT8_CASES, "irodori-ref-v5-int8"),
+    "pdd4": ("dena-ai/Irodori-TTS-v5-Small-PDD-4step", PDD4_CASES, "irodori-ref-v5-pdd4"),
+    "pdd2": ("dena-ai/Irodori-TTS-v5-Small-PDD-2step", PDD2_CASES, "irodori-ref-v5-pdd2"),
 }
+
+
+def install_pdd(steps: int) -> None:
+    """PDD のモデルとサンプラを原典のランタイムへ差し替える(モデルカードの「使い方」のコードと同じ)。
+
+    原典のランタイムはステップごとの head を持つ出力層と PDD のサンプリングに対応していないので、モデルを読み込む前に
+    差し替える。ステップ数や誘導の強さなど、RF のサンプリング設定は使われない。
+    """
+
+    class PDDModel(irodori_tts.checkpoint.TextToLatentRFDiT):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            out = self.out_proj
+            self.out_proj = torch.nn.Linear(out.in_features, steps * out.out_features)
+
+    def pdd_schedule(n):
+        grid = torch.cos(torch.arange(129, dtype=torch.float64) * math.pi / 256)
+        grid[0], grid[-1] = 1.0, 0.0
+        return grid.float()[:: 128 // n]
+
+    @torch.inference_mode()
+    def sample_pdd(model, conditions, latent_mask, *, initial_noise, use_context_kv_cache=True, **_):
+        x = initial_noise.float()
+        context = model.project_context(conditions) if use_context_kv_cache else None
+        times = pdd_schedule(steps).to(x.device)
+        for i in range(steps):
+            t = times[i].expand(x.shape[0]).to(model.dtype)
+            out = model.velocity(x.to(model.dtype), t, conditions, latent_mask, context_kv=context)
+            velocity = out.reshape(*x.shape[:2], steps, x.shape[2])[:, :, i].float()
+            x = x + (times[i + 1] - times[i]) * velocity
+        return x.to(model.dtype)
+
+    irodori_tts.checkpoint.TextToLatentRFDiT = PDDModel
+    generation.sample_euler_rf_cfg = sample_pdd
 
 
 def dequantized_checkpoint(snapshot: Path, out_dir: Path) -> Path:
@@ -150,8 +203,10 @@ def main() -> None:
     args = [a for a in args if not a.startswith("--")]
     mode = flags[0].removeprefix("--") if flags else "rf"
     if len(flags) > 1 or mode not in MODES:
-        raise SystemExit("usage: dump_irodori_v5_ref.py [--mf | --int8] [out_dir]")
+        raise SystemExit("usage: dump_irodori_v5_ref.py [--mf | --int8 | --pdd4 | --pdd2] [out_dir]")
     repo, cases, default_dir = MODES[mode]
+    if mode.startswith("pdd"):
+        install_pdd(int(mode.removeprefix("pdd")))
     out_dir = Path(args[0]) if args else Path(__file__).resolve().parents[3] / "target" / default_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 

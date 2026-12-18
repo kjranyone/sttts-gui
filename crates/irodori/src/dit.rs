@@ -658,6 +658,8 @@ pub struct Dit {
     in_proj: Linear,
     out_norm: RmsNorm<3>,
     out_proj: Linear,
+    /// 出力層が並べている速度の数。1 が普通のモデルで、PDD の蒸留版はステップ数(ステップ i は i 番目の速度を使う)
+    velocity_heads: usize,
     speaker_encoder: Option<LatentEncoder>,
     speaker_norm: Option<RmsNorm<3>>,
     /// v5: 直前の音声のエンコーダとノルム
@@ -732,6 +734,15 @@ impl Dit {
             }
             None => None,
         };
+        // 出力層: 速度 1 つ(RF / MeanFlow)か、PDD の蒸留版ではステップごとの速度の head を並べたもの
+        let out_proj = Linear::load(w, "out_proj", true, device)?;
+        let dim = cfg.patched_latent_dim();
+        ensure!(out_proj.out_dim().is_multiple_of(dim), "out_proj has {} outputs, not a multiple of the latent size {dim}", out_proj.out_dim());
+        let velocity_heads = out_proj.out_dim() / dim;
+        ensure!(
+            velocity_heads == 1 || (cfg.is_v5() && !cfg.is_meanflow()),
+            "out_proj with {velocity_heads} velocity heads (a PDD-distilled model) is only supported for v5 RF checkpoints"
+        );
         Ok(Self {
             cfg: cfg.clone(),
             device: device.clone(),
@@ -740,7 +751,8 @@ impl Dit {
             delta_cond_module: if cfg.is_meanflow() { Some(CondMlp::load(w, "delta_cond_module", device)?) } else { None },
             in_proj: Linear::load(w, "in_proj", true, device)?,
             out_norm: RmsNorm::from_weights(w, "out_norm.weight", [1, 1, cfg.model_dim], eps, device)?,
-            out_proj: Linear::load(w, "out_proj", true, device)?,
+            out_proj,
+            velocity_heads,
             speaker_encoder,
             speaker_norm,
             prefix_encoder,
@@ -822,7 +834,15 @@ impl Dit {
         self.delta_cond_module.is_some()
     }
 
-    /// `x_t`: `[B, S, latent_dim*latent_patch]`、`t` / `delta_t`: `[B]`。速度 `[B, S, ..]` を返す。
+    /// PDD(Parallel Decoding Distillation)で蒸留したチェックポイントなら、そのステップ数。
+    /// 構造は v5 の RF と同じで、出力層がステップごとの速度の head を持つ(出力は `[B, S, steps * dim]`)。
+    /// 誘導は重みに蒸留済みで、ステップ数は変えられない
+    pub fn pdd_steps(&self) -> Option<usize> {
+        (self.velocity_heads > 1).then_some(self.velocity_heads)
+    }
+
+    /// `x_t`: `[B, S, latent_dim*latent_patch]`、`t` / `delta_t`: `[B]`。速度 `[B, S, ..]` を返す
+    /// (PDD のチェックポイントは全ステップの速度を並べた `[B, S, steps * ..]`)。
     /// `delta_t` は MeanFlow のときだけ渡す(RF は None)。`kv` が `None` のときは都度 `build_context_kv_cache` する。
     pub fn forward_with_encoded_conditions(
         &self,

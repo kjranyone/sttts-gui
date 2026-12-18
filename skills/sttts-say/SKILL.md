@@ -125,6 +125,8 @@ What this means for you:
 `sttts-say model list` shows the models, which one is current, and whether its weights are already downloaded.
 
 - `v5-small-mf` (default): Irodori-TTS v5, MeanFlow, 4 steps (4.8 GB download). Fast; good for drafts and for final lines with a voice that has reference audio. Delivery is written as tags. Cannot design a voice from a caption. See [The v5 models](#the-v5-models).
+- `v5-small-pdd4`: v5 Small distilled by DeNA (PDD), 4 steps (4.7 GB download). As fast as `v5-small-mf`, and it can design a voice from a caption. The number of steps is fixed.
+- `v5-small-pdd2`: the 2-step PDD version (4.7 GB download): fewer steps, slightly less accurate and natural.
 - `v5-small`: v5, RF, 40 steps with guidance (CFG), 1.2B parameters (4.7 GB download). The most expressive, and the one that can design a voice from a caption; about 20 times the computation of `v5-small-mf`.
 - `v5-small-int8`: `v5-small` with int8 weights (1.4 GB download).
 - `v4.1-small-mf`: the previous default. MeanFlow, 4 steps; delivery is written as emoji. Smaller download (3.1 GB) and less GPU memory than v5.
@@ -149,7 +151,7 @@ Which one to suggest:
 
 The v4 Large models are subject to the Gemma Terms of Use (`model use` prints the link); when you use them, include that link in your report.
 
-`sttts-say model use NAME` records the choice in `data/backend.json` (`tts.model`); it is not a per-command flag, and every line of a run uses the same model. Switch when the task calls for it, weighing the first download (`download_mb`, minutes for several GB) and the slower RF synthesis against the gain. The choice stays recorded for later calls, so say in your report which model is now selected. RF-only options (`cfg_scale_text`, `cfg_scale_speaker`, `cfg_guidance_mode`, ...) go in `sampling`; MeanFlow ignores them.
+`sttts-say model use NAME` records the choice in `data/backend.json` (`tts.model`); it is not a per-command flag, and every line of a run uses the same model. Switch when the task calls for it, weighing the first download (`download_mb`, minutes for several GB) and the slower RF synthesis against the gain. The choice stays recorded for later calls, so say in your report which model is now selected. RF-only options (`cfg_scale_text`, `cfg_scale_speaker`, `cfg_guidance_mode`, ...) go in `sampling`; MeanFlow and PDD ignore them (PDD also ignores `num_steps`).
 
 ### What a model switch changes
 
@@ -170,7 +172,7 @@ The v4 Large models are subject to the Gemma Terms of Use (`model use` prints th
 
 ### The v5 models
 
-`v5-small-mf` (the default), `v5-small` and `v5-small-int8` take different inputs from the v4 models. The commands and the script format are the same; what you write in them changes.
+`v5-small-mf` (the default), `v5-small`, `v5-small-int8`, `v5-small-pdd4` and `v5-small-pdd2` take different inputs from the v4 models. The commands and the script format are the same; what you write in them changes.
 
 - **Tags, not emoji.** Write delivery inside `text`, in English:
   - Free-form tags in square brackets. A delivery tag at the start of a line, two or three descriptors separated by commas: `[calm, measured narration]`, `[shy, breathy]`, `[cheerful, animated]`. Event tags at the start or end of a line or after `、` `…` `。`: `[pause]`, `[soft inhalation]`, `[soft breathy giggle]`, `[sharp gasp]`.
@@ -180,7 +182,7 @@ The v4 Large models are subject to the Gemma Terms of Use (`model use` prints th
 - **`style` is the Style caption**, the delivery of the whole line, passed separately from the voice. A full sentence ending in `。` is passed as written (`落ち着いた丁寧な話し方。一定のペースで、明瞭に語る。`); a short phrase (`囁くように`) is wrapped as `話し方は囁くように。`. Text without tags tends to come out flat even with a style, so use tags for expressive lines.
 - **A voice is reference audio or a caption, not both.** v5 cannot use a voice caption together with reference audio, and `v5-small-mf` cannot use a voice caption at all. So:
   - A voice with `NAME.wav`: the reference audio is the voice. Its caption is not dropped; it is passed in the Style caption together with `style` (the same sentence the v4 models receive).
-  - A voice with only caption + seed, on `v5-small` / `v5-small-int8`: the caption designs the voice (v5's Voice caption).
+  - A voice with only caption + seed, on `v5-small` / `v5-small-int8` / `v5-small-pdd4` / `v5-small-pdd2`: the caption designs the voice (v5's Voice caption).
   - A voice with only caption + seed, on `v5-small-mf`: nothing defines the speaker, so the voice changes from line to line (the caption only acts as style). Do not render lines this way; make reference audio first.
 - All of a voice's reference audio is used, not only the first file.
 - One chunk can be up to 60 seconds long.
@@ -192,7 +194,7 @@ Reference audio is what keeps the output stable: the same person, the same timbr
 
 1. **Use an existing voice when one fits.** `sttts-say voice list` shows the user's voices and 38 bundled presets with reference audio: eight general ones (`genki`, `kuudere`, `narrator`, `ojisan`, `oneesan`, `seinen`, `shounen`, `tsundere`) and thirty anime-style characters — 15 female (`idol`, `imouto`, `neko`, `gyaru`, `meganekko`, `ojousama`, `yandere`, `sukeban`, `maid`, `miko`, `warrior`, `sensei`, `witch`, `koakuma`, `queen`) and 15 male (`shota`, `bochama`, `hero`, `otaku`, `aniki`, `yankee`, `android`, `prince`, `senpai`, `samurai`, `megane`, `chuuni`, `elder`, `villain`, `butler`) — made with Irodori-TTS v4.1 Anime and v4.1 Small. For an anime-style character, start from the closest of these and put the details in `style` before auditioning new seeds. A preset close to the character, with the details in `style`, is better than no reference. The presets are built into the executable: any `sttts-say` command (e.g. `voice list`) writes the missing ones to `data/voices/` and says so on stderr. Do not fetch them from the repository. A preset that is still missing was deleted by the user and is not written again; make a voice instead (step 2).
 2. **Otherwise make one first**, before the lines:
-   1. Audition seeds: `sttts-say audition --text "はじめまして、ミオです。よろしくね。" --caption "明るい十代の女の子の声" --count 6`. Designing a voice from a caption needs an RF model: the default `v5-small-mf` cannot do it, so run `sttts-say model use v5-small` first (and switch back afterwards if you want the fast model for the lines; reference audio carries over).
+   1. Audition seeds: `sttts-say audition --text "はじめまして、ミオです。よろしくね。" --caption "明るい十代の女の子の声" --count 6`. Designing a voice from a caption needs `v5-small` or a PDD model: the default `v5-small-mf` cannot do it, so run `sttts-say model use v5-small` (or `v5-small-pdd4`, which is as fast as the default) first (and switch back afterwards if you want the fast model for the lines; reference audio carries over).
    2. Pick one of the returned `takes[].out` yourself (see [Choosing a take without hearing it](#choosing-a-take-without-hearing-it)), and keep the others for your report.
    3. Save it: `sttts-say voice save mio --from <chosen take .wav>`. This copies the take as `data/voices/mio.wav` (reference audio) and stores its caption (without the per-line style) and seed in `mio.json`. Existing voices are never overwritten.
 3. **Then use only `--voice mio` / `"voice":"mio"`**, and change only `style` per line. Keep the voice's caption; a per-line `caption` that contradicts the reference makes the output less stable.

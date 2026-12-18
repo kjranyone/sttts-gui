@@ -1,6 +1,6 @@
 # Irodori-TTS 純 Rust 実装(crates/irodori)
 
-PyTorch / Python に依存しない Irodori-TTS(v4.1 Small MF / RF、v4 Large、v5 Small RF / MF、それぞれの int8 weight-only 版)の推論。**目標: 純 Rust で、PyTorch 実装と数値が一致し(高精度)、Intel Arc を含む GPU で速い(高速)。**
+PyTorch / Python に依存しない Irodori-TTS(v4.1 Small MF / RF、v4 Large、v5 Small RF / MF、それぞれの int8 weight-only 版、DeNA の v5 Small PDD 蒸留版)の推論。**目標: 純 Rust で、PyTorch 実装と数値が一致し(高精度)、Intel Arc を含む GPU で速い(高速)。**
 
 ## 方針
 
@@ -13,6 +13,12 @@ PyTorch / Python に依存しない Irodori-TTS(v4.1 Small MF / RF、v4 Large、
 - **PyTorch 実装が正**。原典は `tools/reference/.venv/Lib/site-packages/irodori_tts/`(`uv sync` で作る参照用環境)(`model.py` / `inference_runtime.py` / `meanflow.py` / `rf.py` / `codec.py` / `duration.py` / `text_normalization.py` / `attention.py`)。挙動に迷ったら原典を読み、参照出力で確かめる。
 - 対象は MeanFlow(`flow_parameterization == "meanflow"`、4 ステップ)と RF(`rf_velocity`、40 ステップ + CFG)。両者の重みの違いは MeanFlow の区間長埋め込み(`delta_cond_module`)の有無だけで、DiT・条件エンコーダ・長さ予測は共通。
   RF のサンプラ(`sampler::sample_euler_rf_cfg_padded`)は原典 `sample_euler_rf_cfg` の全オプション(CFG の 3 方式、CFG をかける時刻範囲、truncation、score rescale、話者 K/V の強調、話者なし側の mask / noise、linear / sway)を持つ。
+- DeNA の PDD(Parallel Decoding Distillation)蒸留版(`dena-ai/Irodori-TTS-v5-Small-PDD-{4,2}step`)は、v5 Small(RF)の DiT だけを蒸留したもの。
+  設定(`config_json`)とエンコーダ・長さ予測は v5 Small と同じで、違いは出力層 `out_proj` がステップごとの速度の head を並べている
+  (出力が `steps × 潜在の次元`)ことだけ。設定に印が無いので、`Dit::load` が出力層の形から見分ける(`Dit::pdd_steps`)。
+  サンプラ(`sampler::sample_euler_pdd_padded`)はモデルカードの `sample_pdd` と同じで、時刻は `cos(πk/256)` の 129 点を `128 / steps` おきに
+  取り(`sampler::pdd_schedule`)、ステップ i は条件付きの順伝播 1 回の出力のうち i 番目の head を使う。誘導は重みに蒸留済みなので CFG の枝を作らず、
+  ステップ数は変えられない(`num_steps` や RF のサンプラの設定は使わず、使わないことを messages で知らせる)。声の caption は使える。
 - テキストのバックボーンは、v4.1 Small が ModernBERT-ja(`modernbert`)、v4 Large が T5Gemma 2 のテキストエンコーダ(`t5gemma`)。
   `text_encoder_config_json` の `model_type` で選ぶ。v4 Large は話者の潜在を 4 フレームずつまとめ(`speaker_patch_size`)、参照音声は最長 120 秒。
 - v5(`config_json` に `prefix_dim` がある)は同じ構造体を使い、違う所だけ `pipeline_v5` と各モジュールの v5 の枝に置く(下の「v5」)。
@@ -63,7 +69,9 @@ alternating・sway・話者 K/V 強調・rescale・truncation・参照音声 2 �
 1 ステップで数倍に増幅し、通しでは潜在が 1% ほどずれるので、各ステップに参照の入力を与えて 1 ステップずつの一致(相対 1e-4 以内)を確かめている。
 v5 Small MF(MA / MB / MC / ME)は最終潜在が相対 1e-5 〜 1.7e-4、最終音声が相対 8e-5 〜 9e-5。v5 Small int8(IA / IC / IE。int8 の重みを fp32 に
 戻して動かした参照と比べる)は最終潜在が相対 3e-5 〜 6e-5、最終音声が相対 9e-5 〜 4e-4。GPU(Arc B580 / wgpu)でも同じテストが通る
-(最終潜在は相対 1e-6 〜 1.1e-4、int8 の IA だけ 2.6e-4。最終音声は相対 1.5e-5 〜 6e-4、IA は 1.4e-3)。参照音声 2 本の話者状態は、codec の誤差
+(最終潜在は相対 1e-6 〜 1.1e-4、int8 の IA だけ 2.6e-4。最終音声は相対 1.5e-5 〜 6e-4、IA は 1.4e-3)。PDD 蒸留版(`v5_pdd_end_to_end_matches_pytorch`。参照は `--pdd4` / `--pdd2` でモデルカードのコードを原典のランタイムに差し込んで作る)は、
+4 ステップ版の PA / PB / PC / PE と 2 ステップ版の TB / TC で、DiT 1 回(全 head)が相対 2e-6 〜 3e-5、最終潜在が相対 7e-6 〜 6.5e-4、
+最終音声が相対 2e-5 〜 1.7e-3。GPU(Apple M シリーズ / wgpu の Metal)でも同じテストが通る(最終潜在は相対 3.2e-4 以内)。参照音声 2 本の話者状態は、codec の誤差
 (相対 1e-5)が 8 層の話者エンコーダで重なって通しでは相対 1.1e-4 になるので、通しの許容を 1e-3 にし、段ごとの一致
 (codec 相対 7e-6、話者エンコーダ相対 2e-5)を `v5_two_references_match_pytorch_per_stage` で確かめている。
 

@@ -165,6 +165,8 @@ sttts-say model use v5-small        # switch to the higher-quality RF model (slo
 | Model | Download | Use |
 |---|---|---|
 | `v5-small-mf` (default) | 4.8 GB | The MeanFlow version of [Irodori-TTS v5 Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small), 4 steps. Fast enough for conversation. Delivery is written as tags in the text (`[cheerful, animated]`, `<whisper>…</whisper>`) instead of emoji. Cannot design a voice from a caption (use reference audio) |
+| `v5-small-pdd4` | 4.7 GB | v5 Small distilled by DeNA with [Parallel Decoding Distillation](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-4step), 4 steps. As fast as `v5-small-mf`, and unlike it, can design a voice from a caption. The number of steps is fixed |
+| `v5-small-pdd2` | 4.7 GB | The [2-step version](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step) of the PDD model: half the steps, slightly less accurate and natural |
 | `v5-small` | 4.7 GB | The RF version of v5 Small (40 steps with guidance, 1.2B parameters). The most expressive, and can design a voice from a caption. About 20x the computation; up to 60 seconds per chunk |
 | `v5-small-int8` | 1.4 GB | `v5-small` with int8 weights, for GPUs with little memory |
 | `v4.1-small-mf` | 3.1 GB | The previous default. MeanFlow, 4 steps; delivery is written as emoji. Smaller download and less GPU memory than v5 |

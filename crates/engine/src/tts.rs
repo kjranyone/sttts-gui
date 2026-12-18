@@ -127,9 +127,9 @@ pub fn sampling_fields() -> Vec<SamplingField> {
             "num_steps",
             tr!("Steps", "ステップ数", "步数"),
             tr!(
-                "More is more careful but slower (empty = the model's default: 4 for MeanFlow, 40 for RF)",
-                "多いほど丁寧だが遅い(空 = モデルの既定: MeanFlow は 4、RF は 40)",
-                "越多越精细但越慢(空 = 模型默认:MeanFlow 为 4,RF 为 40)"
+                "More is more careful but slower (empty = the model's default: 4 for MeanFlow, 40 for RF). PDD models always use their fixed number of steps",
+                "多いほど丁寧だが遅い(空 = モデルの既定: MeanFlow は 4、RF は 40)。PDD のモデルは決まったステップ数で動き、この指定は使わない",
+                "越多越精细但越慢(空 = 模型默认:MeanFlow 为 4,RF 为 40)。PDD 模型固定使用其步数,忽略此项"
             ),
             Int,
             d.num_steps.into(),
@@ -599,8 +599,8 @@ pub struct TtsModel {
     pub weights: &'static str,
     /// 表示名(今の表示言語)
     pub label: &'static str,
-    /// MeanFlow(数ステップ)か RF(40 ステップ + CFG)か
-    pub meanflow: bool,
+    /// サンプリングの方式(既定のステップ数が違う)
+    pub sampler: Sampler,
     /// v5 か。表現はテキストのタグで指示し(絵文字は使わない)、声の caption と話し方が別の入力で、
     /// 声の caption は参照音声と同時に使えない
     pub v5: bool,
@@ -610,6 +610,28 @@ pub struct TtsModel {
     pub summary: &'static str,
     /// MIT 以外の利用条件(名前, URL)。選ぶときに示す
     pub license: Option<(&'static str, &'static str)>,
+}
+
+/// モデルのサンプリングの方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sampler {
+    /// RF(既定 40 ステップ + CFG)
+    Rf,
+    /// MeanFlow(既定 4 ステップ。CFG は蒸留で織り込み済み、声の caption は使えない)
+    MeanFlow,
+    /// PDD の蒸留版(ステップ数は固定。誘導は重みに蒸留済みで、声の caption も使える)
+    Pdd { steps: usize },
+}
+
+impl Sampler {
+    /// `sttts-say model list` の `method` に出す名前
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rf => "rf",
+            Self::MeanFlow => "meanflow",
+            Self::Pdd { .. } => "pdd",
+        }
+    }
 }
 
 /// v4 Large は T5Gemma 2 由来のエンコーダを含むので Gemma の利用規約に従う
@@ -630,13 +652,51 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v5 Small MeanFlow(タグで演技を指示・高速・会話向け)",
                 "Irodori v5 Small MeanFlow(用标签指示表演,高速、适合对话)"
             ),
-            meanflow: true,
+            sampler: Sampler::MeanFlow,
             v5: true,
             download_mb: 4777,
             summary: tr!(
                 "MeanFlow, 4 steps: v5 Small distilled for speed, for live conversation (default). Delivery is written as tags in the text ([cheerful, animated], <whisper>…</whisper>), with a separate style for the whole utterance. It cannot design a voice from a caption (use reference audio, or no voice at all)",
                 "MeanFlow、4 ステップ。v5 Small を高速化した蒸留版で、会話向け(既定)。演技はテキストのタグ([cheerful, animated]、<whisper>…</whisper>)で書き、発話全体の話し方は別に指定する。caption から声を作ることはできない(参照音声を使うか、声を指定しない)",
                 "MeanFlow,4 步。v5 Small 的加速蒸馏版,适合对话(默认)。表演用文本中的标签([cheerful, animated]、<whisper>…</whisper>)书写,整句的说话方式另行指定。不能根据描述设计声音(请使用参考音频,或不指定声音)"
+            ),
+            license: None,
+        },
+        TtsModel {
+            alias: "v5-small-pdd4",
+            repo: "dena-ai/Irodori-TTS-v5-Small-PDD-4step",
+            weights: irodori::pipeline::MODEL_WEIGHTS,
+            label: tr!(
+                "Irodori v5 Small PDD 4-step (tags, fast, voice captions)",
+                "Irodori v5 Small PDD 4 ステップ(タグで演技を指示・高速・caption で声を作れる)",
+                "Irodori v5 Small PDD 4 步(用标签指示表演,高速,可根据描述设计声音)"
+            ),
+            sampler: Sampler::Pdd { steps: 4 },
+            v5: true,
+            download_mb: 4748,
+            summary: tr!(
+                "PDD, 4 steps: v5 Small distilled by DeNA (Parallel Decoding Distillation), with the guidance distilled into the weights. As much computation as the MeanFlow version, and unlike it, it can design a voice from a caption (without reference audio). The number of steps is fixed. Delivery is written as tags in the text ([cheerful, animated], <whisper>…</whisper>), with a separate style for the whole utterance",
+                "PDD、4 ステップ。DeNA が v5 Small を蒸留したもの(Parallel Decoding Distillation)で、誘導は重みに蒸留済み。計算量は MeanFlow 版と同じで、MeanFlow 版と違い caption から声を作れる(参照音声なしのとき)。ステップ数は変えられない。演技はテキストのタグ([cheerful, animated]、<whisper>…</whisper>)で書き、発話全体の話し方は別に指定する",
+                "PDD,4 步。DeNA 对 v5 Small 的蒸馏版(Parallel Decoding Distillation),引导已蒸馏进权重。计算量与 MeanFlow 版相同,且与其不同,可根据描述设计声音(无参考音频时)。步数不可更改。表演用文本中的标签([cheerful, animated]、<whisper>…</whisper>)书写,整句的说话方式另行指定"
+            ),
+            license: None,
+        },
+        TtsModel {
+            alias: "v5-small-pdd2",
+            repo: "dena-ai/Irodori-TTS-v5-Small-PDD-2step",
+            weights: irodori::pipeline::MODEL_WEIGHTS,
+            label: tr!(
+                "Irodori v5 Small PDD 2-step (tags, fastest v5, voice captions)",
+                "Irodori v5 Small PDD 2 ステップ(タグで演技を指示・v5 で最速・caption で声を作れる)",
+                "Irodori v5 Small PDD 2 步(用标签指示表演,v5 中最快,可根据描述设计声音)"
+            ),
+            sampler: Sampler::Pdd { steps: 2 },
+            v5: true,
+            download_mb: 4748,
+            summary: tr!(
+                "PDD, 2 steps: the 2-step version of the PDD model. Half the sampling steps of the 4-step version, slightly less accurate and natural. The number of steps is fixed",
+                "PDD、2 ステップ。PDD 版の 2 ステップ版。サンプリングのステップ数は 4 ステップ版の半分で、読みの正確さと自然さはわずかに落ちる。ステップ数は変えられない",
+                "PDD,2 步。PDD 模型的 2 步版。采样步数为 4 步版的一半,读音准确度和自然度略低。步数不可更改"
             ),
             license: None,
         },
@@ -649,7 +709,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v5 Small RF(タグで演技を指示・最も表現豊か・低速)",
                 "Irodori v5 Small RF(用标签指示表演,表现力最强,低速)"
             ),
-            meanflow: false,
+            sampler: Sampler::Rf,
             v5: true,
             download_mb: 4748,
             summary: tr!(
@@ -668,7 +728,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v5 Small RF int8(タグで演技を指示・GPU メモリが少ない環境向け)",
                 "Irodori v5 Small RF int8(用标签指示表演,适合显存较少的环境)"
             ),
-            meanflow: false,
+            sampler: Sampler::Rf,
             v5: true,
             download_mb: 1421,
             summary: tr!(
@@ -687,7 +747,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Small MeanFlow(高速・会話向け)",
                 "Irodori v4.1 Small MeanFlow(高速、适合对话)"
             ),
-            meanflow: true,
+            sampler: Sampler::MeanFlow,
             v5: false,
             download_mb: 3093,
             summary: tr!(
@@ -706,7 +766,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Small RF(高品質・低速)",
                 "Irodori v4.1 Small RF(高质量、低速)"
             ),
-            meanflow: false,
+            sampler: Sampler::Rf,
             v5: false,
             download_mb: 3064,
             summary: tr!(
@@ -725,7 +785,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Small RF int8(GPU メモリが少ない環境向け)",
                 "Irodori v4.1 Small RF int8(适合显存较少的环境)"
             ),
-            meanflow: false,
+            sampler: Sampler::Rf,
             v5: false,
             download_mb: 914,
             summary: tr!(
@@ -744,7 +804,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Anime RF(アニメ調の声)",
                 "Irodori v4.1 Anime RF(动漫风格的声音)"
             ),
-            meanflow: false,
+            sampler: Sampler::Rf,
             v5: false,
             download_mb: 3064,
             summary: tr!(
@@ -763,7 +823,7 @@ pub fn tts_models() -> Vec<TtsModel> {
                 "Irodori v4.1 Anime RF int8(アニメ調・GPU メモリが少ない環境向け)",
                 "Irodori v4.1 Anime RF int8(动漫风格,适合显存较少的环境)"
             ),
-            meanflow: false,
+            sampler: Sampler::Rf,
             v5: false,
             download_mb: 914,
             summary: tr!(
@@ -778,7 +838,7 @@ pub fn tts_models() -> Vec<TtsModel> {
             repo: "Aratako/Irodori-TTS-v4-Large",
             weights: irodori::pipeline::MODEL_WEIGHTS,
             label: tr!("Irodori v4 Large RF (highest quality, needs a large GPU)", "Irodori v4 Large RF(最高品質・大容量の GPU 向け)", "Irodori v4 Large RF(最高质量,需大显存 GPU)"),
-            meanflow: false,
+            sampler: Sampler::Rf,
             v5: false,
             download_mb: 13153,
             summary: tr!(
@@ -793,7 +853,7 @@ pub fn tts_models() -> Vec<TtsModel> {
             repo: "Aratako/Irodori-TTS-v4-Large-Quantized",
             weights: "int8-weight-only/model.safetensors",
             label: tr!("Irodori v4 Large RF int8 (high quality, mid-range GPUs)", "Irodori v4 Large RF int8(高品質・中程度の GPU 向け)", "Irodori v4 Large RF int8(高质量,适合中端 GPU)"),
-            meanflow: false,
+            sampler: Sampler::Rf,
             v5: false,
             download_mb: 3840,
             summary: tr!(
@@ -807,9 +867,13 @@ pub fn tts_models() -> Vec<TtsModel> {
 }
 
 impl TtsModel {
-    /// 既定のステップ数(MeanFlow 4、RF 40)
+    /// 既定のステップ数(MeanFlow 4、RF 40、PDD はモデルで決まった数)
     pub fn default_steps(&self) -> usize {
-        if self.meanflow { 4 } else { 40 }
+        match self.sampler {
+            Sampler::Rf => 40,
+            Sampler::MeanFlow => 4,
+            Sampler::Pdd { steps } => steps,
+        }
     }
 }
 
@@ -847,7 +911,7 @@ pub fn style_caption(style: &str) -> String {
 ///
 /// v5 の声は参照音声か声の caption のどちらか一方で決まり、MeanFlow 版は声の caption を使えない。アプリの caption
 /// (GUI の「話し方」欄、声のファイルの caption)は v4 系では 1 つの caption として声と話し方の両方に効いていたので、
-/// 声の caption として渡せるとき(参照音声が無く、RF のモデル)だけ声に使い、それ以外は v4 系と同じ文
+/// 声の caption として渡せるとき(参照音声が無く、RF か PDD のモデル)だけ声に使い、それ以外は v4 系と同じ文
 /// ([`compose_caption`])を話し方の caption にする(捨てない)。
 pub fn v5_captions(caption: Option<&str>, style: Option<&str>, has_reference: bool, meanflow: bool) -> (Option<String>, Option<String>) {
     match caption {
@@ -1371,12 +1435,16 @@ mod tests {
 
     #[test]
     fn v5_models_and_style_caption() {
-        for alias in ["v5-small", "v5-small-mf", "v5-small-int8"] {
+        for alias in ["v5-small", "v5-small-mf", "v5-small-int8", "v5-small-pdd4", "v5-small-pdd2"] {
             assert!(model_is_v5(alias), "{alias}");
         }
-        assert!(model_is_v5(DEFAULT_TTS_MODEL) && tts_model(DEFAULT_TTS_MODEL).unwrap().meanflow);
+        assert!(model_is_v5(DEFAULT_TTS_MODEL) && tts_model(DEFAULT_TTS_MODEL).unwrap().sampler == Sampler::MeanFlow);
         assert!(!model_is_v5("v4.1-small-mf") && !model_is_v5("v4-large") && !model_is_v5("unknown"));
-        assert!(tts_model("v5-small-mf").unwrap().meanflow && !tts_model("v5-small").unwrap().meanflow);
+        assert_eq!(tts_model("v5-small").unwrap().sampler, Sampler::Rf);
+        // PDD はステップ数がモデルで決まる
+        assert_eq!(tts_model("v5-small-pdd4").unwrap().default_steps(), 4);
+        assert_eq!(tts_model("v5-small-pdd2").unwrap().default_steps(), 2);
+        assert_eq!(tts_model("v5-small").unwrap().default_steps(), 40);
         // 短い言い回しは v4 系の caption と同じ形に、文はそのまま
         assert_eq!(style_caption("囁くように"), "話し方は囁くように。");
         assert_eq!(style_caption(" 落ち着いた丁寧な話し方。一定のペースで語る。 "), "落ち着いた丁寧な話し方。一定のペースで語る。");
